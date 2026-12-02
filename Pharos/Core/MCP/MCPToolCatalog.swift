@@ -73,7 +73,7 @@ enum MCPToolCatalog {
          "minimum": .int(minimum), "maximum": .int(maximum), "default": .int(value)]
     }
 
-    private static let tabId = string("A query tab's id, from list_tabs, create_tab or open_session.")
+    private static let tabId = string("A query tab's id, from list_tabs.")
     private static let cardId = string("A card's id, from list_cards or create_card.")
 
     private static let pageProperties: [String: JSONValue] = [
@@ -103,124 +103,85 @@ enum MCPToolCatalog {
 
     private static let variableValueGuide = "By type. number: 42 or 2.5. bool: true, false or NULL. date: YYYY-MM-DD or today. timestamp: YYYY-MM-DD HH:MM:SS or now. timestamptz: YYYY-MM-DD HH:MM:SS followed by an IANA zone such as Europe/Paris, or now. list_text and list_number: one item per line. text and literal: any text."
 
-    private static let variableLinks: JSONValue = [
-        "type": "array",
-        "items": ["type": "string"],
-        "description": "Connection ids from list_connections. The variable is available only on these. An empty list makes it global: available on every connection, including ones not shared with this app.",
-    ]
-
     private static let variableId = string("A variable's id, from list_variables or create_variable.")
 
     // MARK: - The tools
 
     static let tools: [Tool] = [
-        Tool(name: "list_connections", title: "List connections",
-             description: "The database connections the user shares with this app: id, name, engine (postgres or duckdb), database, default schema and whether Pharos is connected. Connections the user has not shared are not listed, and their tabs, history, workspaces and Sessions are not available through any tool. Passwords and hosts are not included.",
+        Tool(name: "list_tabs", title: "List shared tabs",
+             description: "The open query tabs in Pharos that the user explicitly shared with this app: id, name, database connection, engine, schema, whether the tab is locked to that schema, connection status, read-only state, bound Session, card count, and whether it has unsaved changes. Tabs the user has not shared with this app are not listed.",
              properties: [:], required: [], readOnly: true, destructive: false),
 
-        Tool(name: "connect", title: "Connect",
-             description: "Connect Pharos to a saved connection and wait for the attempt to finish. Pharos may ask the user for a password.",
-             properties: ["connection_id": string("A connection id from list_connections.")],
-             required: ["connection_id"], readOnly: false, destructive: false),
-
-        Tool(name: "list_tabs", title: "List open tabs",
-             description: "The query tabs open in Pharos, in every window: id, name, connection, the saved Session it is bound to, its card count and whether it has unsaved changes.",
-             properties: [:], required: [], readOnly: true, destructive: false),
-
-        Tool(name: "list_saved_sessions", title: "List saved Sessions",
-             description: "The saved Sessions (saved queries) in the Pharos library: id, name, folder, connection and when each was last saved.",
-             properties: ["search": string("Only Sessions whose name or folder contains this text (case-insensitive).")],
-             required: [], readOnly: true, destructive: false),
-
-        Tool(name: "list_workspaces", title: "List recent workspaces",
-             description: "Recent workspaces from the Pharos Results History: id, name, connection, number of queries and last activity, newest first.",
+        Tool(name: "list_tables", title: "List tables in tab's schema",
+             description: "Lists tables and views available to a shared tab. If the tab is locked to a specific schema, only objects in that schema are returned; otherwise objects across the tab's connection are listed. Use this instead of querying information_schema or pg_catalog directly.",
              properties: [
-                "search": string("Only workspaces whose SQL or name matches this text."),
-                "limit": integer("Workspaces to return.", minimum: 1, maximum: 200, default: 25),
+                "tab_id": tabId,
+                "search": string("Only tables or views whose name contains this text (case-insensitive)."),
              ],
-             required: [], readOnly: true, destructive: false),
+             required: ["tab_id"], readOnly: true, destructive: false),
 
-        Tool(name: "search_history", title: "Search query history",
-             description: "Search the queries Pharos has run (Results History), newest first: the SQL, when it ran, how long it took, its row count or its error. search is a full-text match on the SQL. Use status \"failed\" to find errors. An entry's SQL longer than max_sql_chars is cut short. Runs that used a variable the user has not shared with this app are left out.",
+        Tool(name: "describe_table", title: "Describe a table",
+             description: "Returns the columns (name, data type, nullability, default value, and whether it is part of the primary key) of a table or view in a shared tab's allowed schema. Use this instead of querying information_schema or pg_catalog directly.",
              properties: [
-                "search": string("Words the SQL must contain (full-text, so whole words and prefixes such as orders*)."),
-                "connection_id": string("Only queries run on this connection (from list_connections)."),
-                "status": ["type": "string", "enum": ["all", "succeeded", "failed"], "default": "all",
-                           "description": "Which runs: all of them, those that succeeded, or those that failed or were cancelled."],
-                "limit": integer("Entries to return.", minimum: 1, maximum: 200, default: 25),
-                "offset": integer("Entries to skip, for the next page.", minimum: 0, maximum: Int(Int32.max), default: 0),
-                "max_sql_chars": integer("Characters of an entry's SQL before it is cut short.",
-                                         minimum: 50, maximum: maxCellChars, default: 2_000),
+                "tab_id": tabId,
+                "table": string("The table or view name (from list_tables)."),
+                "schema": string("Optional schema name when the tab is not locked to a single schema. Refused if the tab is locked to a different schema."),
              ],
-             required: [], readOnly: true, destructive: false),
+             required: ["tab_id", "table"], readOnly: true, destructive: false),
 
         Tool(name: "list_variables", title: "List query variables",
-             description: "The query variables a card can use as {{name}}: each one's id, name, type (literal, text, number, bool, date, timestamp, timestamptz, list_text or list_number) and whether it is global or linked to particular connections. Give connection_id for the variables a tab on that connection sees. Only the variables the user shares with this app are listed: they choose each variable's AI apps in Pharos's Variable Manager, and a card that uses any other {{name}} does not run for this app. Values are included only if the user allows it in Pharos's settings; run_card fills them in either way.",
-             properties: ["connection_id": string("Only the variables available on this connection (global ones and those linked to it).")],
-             required: [], readOnly: true, destructive: false),
+             description: "The query variables a shared tab's cards can use as {{name}}: each one's id, name, type (literal, text, number, bool, date, timestamp, timestamptz, list_text or list_number) and whether it is global or linked to the tab's connection. Only the variables the user shares with this app are listed: they choose each variable's AI apps in Pharos's Variable Manager, and a card that uses any other {{name}} does not run for this app. Values are included only if the user allows it in Pharos's settings; run_card fills them in either way.",
+             properties: ["tab_id": tabId],
+             required: ["tab_id"], readOnly: true, destructive: false),
 
         Tool(name: "create_variable", title: "Create a query variable",
-             description: "Define a new query variable that cards can use as {{name}}. It is shared with this app; the user decides which other AI apps can use it. Pharos asks the user to confirm in its window, unless they let this app change variables without asking, and this call waits for the answer; if they decline or do not answer, nothing is created.",
+             description: "Define a new query variable linked to a shared tab's connection so cards can use it as {{name}}. It is shared with this app; the user decides which other AI apps can use it. Pharos asks the user to confirm in its window, unless they let this app change variables without asking, and this call waits for the answer; if they decline or do not answer, nothing is created.",
              properties: [
+                "tab_id": tabId,
                 "name": string("The variable's name. " + variableNameGuide),
                 "type": variableType,
                 "value": string("The value. " + variableValueGuide),
-                "connection_ids": variableLinks,
              ],
-             required: ["name", "type", "value"], readOnly: false, destructive: false),
+             required: ["tab_id", "name", "type", "value"], readOnly: false, destructive: false),
 
         Tool(name: "update_variable", title: "Edit a query variable",
-             description: "Change a variable's name, type, value or connections; give only what changes. Changing a value changes what every card using the variable runs. Renaming does not rewrite cards that use the old {{name}}: update them with update_card. Pharos asks the user to confirm in its window, unless they let this app change variables without asking, and this call waits for the answer. A variable also linked to a connection not shared with this app cannot be changed.",
+             description: "Change a variable's name, type or value; give only what changes. Changing a value changes what every card using the variable runs. Renaming does not rewrite cards that use the old {{name}}: update them with update_card. Pharos asks the user to confirm in its window, unless they let this app change variables without asking, and this call waits for the answer. A variable linked to a connection this app has no shared tab on cannot be changed.",
              properties: [
+                "tab_id": tabId,
                 "variable_id": variableId,
                 "name": string("The new name. " + variableNameGuide),
                 "type": variableType,
                 "value": string("The new value. " + variableValueGuide + " Required with a new type if this app cannot read variable values."),
-                "connection_ids": variableLinks,
              ],
-             required: ["variable_id"], readOnly: false, destructive: true),
+             required: ["tab_id", "variable_id"], readOnly: false, destructive: true),
 
         Tool(name: "delete_variable", title: "Delete a query variable",
-             description: "Delete a query variable. Cards that use it cannot run until it is defined again. Pharos asks the user to confirm in its window, unless they let this app change variables without asking, and this call waits for the answer. A variable also linked to a connection not shared with this app cannot be deleted.",
-             properties: ["variable_id": variableId],
-             required: ["variable_id"], readOnly: false, destructive: true),
-
-        Tool(name: "open_session", title: "Open a Session or workspace",
-             description: "Open a saved Session (with the results saved with it) or a Results History workspace in a Pharos tab, and return the tab. Nothing is run. A Session that is already open is not opened twice.",
+             description: "Delete a query variable. Cards that use it cannot run until it is defined again. Pharos asks the user to confirm in its window, unless they let this app change variables without asking, and this call waits for the answer. A variable linked to a connection this app has no shared tab on cannot be deleted.",
              properties: [
-                "saved_session_id": string("A saved Session id from list_saved_sessions."),
-                "workspace_id": string("A workspace id from list_workspaces. Give this or saved_session_id."),
+                "tab_id": tabId,
+                "variable_id": variableId,
              ],
-             required: [], readOnly: false, destructive: false),
-
-        Tool(name: "create_tab", title: "Create a tab",
-             description: "Open a new, empty query tab in Pharos, bound to a connection.",
-             properties: [
-                "connection_id": string("A connection id from list_connections."),
-                "name": string("The tab's name. Default: Pharos names it after the connection."),
-             ],
-             required: ["connection_id"], readOnly: false, destructive: false),
+             required: ["tab_id", "variable_id"], readOnly: false, destructive: true),
 
         Tool(name: "list_cards", title: "List cards",
-             description: "The query cards of a tab, top to bottom: id, name, version, whether it is locked, its SQL and notes, its run status (idle, queued, running, awaiting_confirmation) and its last run's summary or error.",
+             description: "The query cards of a shared tab, top to bottom: id, name, version, whether it is locked, its SQL and notes, its run status (idle, queued, running, awaiting_confirmation) and its last run's summary or error.",
              properties: ["tab_id": tabId], required: ["tab_id"], readOnly: true, destructive: false),
 
         Tool(name: "get_card", title: "Get a card",
-             description: "One card of a tab, as list_cards describes it. Use it to follow a run that run_card left running.",
+             description: "One card of a shared tab, as list_cards describes it. Use it to follow a run that run_card left running.",
              properties: ["tab_id": tabId, "card_id": cardId],
              required: ["tab_id", "card_id"], readOnly: true, destructive: false),
 
         Tool(name: "create_card", title: "Create a card",
-             description: "Add a query card holding SQL to a tab and show it in Pharos. Give tab_id to add to an open tab, or connection_id to open a new tab on that connection. The card is not run: call run_card. Write one statement per card; Pharos query variables ({{name}}) are allowed, and create_variable defines a new one.",
+             description: "Add a query card holding SQL to a shared tab and show it in Pharos. The card is not run: call run_card. Write one statement per card; Pharos query variables ({{name}}) are allowed, and create_variable defines a new one.",
              properties: [
+                "tab_id": tabId,
                 "sql": string("The card's SQL."),
                 "name": string("The card's name. " + cardNameGuide),
                 "notes": string("Notes about the query, shown beside it. " + cardNotesGuide),
-                "tab_id": tabId,
-                "connection_id": string("Open a new tab on this connection (from list_connections) instead of using tab_id."),
                 "after_card_id": string("Insert after this card. Default: at the end."),
              ],
-             required: ["sql"], readOnly: false, destructive: false),
+             required: ["tab_id", "sql"], readOnly: false, destructive: false),
 
         Tool(name: "update_card", title: "Edit a card",
              description: "Change a card's SQL, name or notes. A locked card (an earlier version that has run) cannot change its SQL. Running an edited card that has run before keeps the old version and puts the edit in a new version below it.",
@@ -233,7 +194,7 @@ enum MCPToolCatalog {
              required: ["tab_id", "card_id"], readOnly: false, destructive: false),
 
         Tool(name: "run_card", title: "Run a card",
-             description: "Run a card on its tab's connection, wait for it to finish (up to wait_seconds), and return its status with the first page of rows. Only a statement that reads the database runs freely: one SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW (on DuckDB also FROM, DESCRIBE, SUMMARIZE) that changes nothing and reads no file or other server; Pharos holds such a run to that. Anything else (INSERT, UPDATE, DELETE, DDL, CREATE, COPY, ATTACH, SET, CALL, DO, more than one statement, DuckDB's read_csv and other file readers) is refused unless the user allows it in Pharos's settings. Then the user confirms each one in Pharos, and the status is awaiting_confirmation meanwhile, unless they let this app change data without asking; a statement that reaches outside the database (COPY, ATTACH, INSTALL, LOAD, EXPORT, SET, a file or another server) is confirmed every time. If the card had run before and its SQL changed, the result goes on a new version of the card: use the card_id this returns.",
+             description: "Run a card on its shared tab's connection (and locked schema, if restricted), wait for it to finish (up to wait_seconds), and return its status with the first page of rows. Only a statement that reads the database runs freely: one SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW (on DuckDB also FROM, DESCRIBE, SUMMARIZE) that changes nothing and reads no file or other server; Pharos holds such a run to that. Anything else (INSERT, UPDATE, DELETE, DDL, CREATE, COPY, ATTACH, SET, CALL, DO, more than one statement, DuckDB's read_csv and other file readers) is refused unless the user allows it in Pharos's settings. Then the user confirms each one in Pharos, and the status is awaiting_confirmation meanwhile, unless they let this app change data without asking; a statement that reaches outside the database (COPY, ATTACH, INSTALL, LOAD, EXPORT, SET, a file or another server) is confirmed every time. When the tab is locked to a schema, queries referencing other schemas, pg_catalog, or information_schema are refused. If the card had run before and its SQL changed, the result goes on a new version of the card: use the card_id this returns.",
              properties: [
                 "tab_id": tabId, "card_id": cardId,
                 "replace": ["type": "boolean", "default": false,
@@ -256,7 +217,7 @@ enum MCPToolCatalog {
              required: ["tab_id", "card_id"], readOnly: false, destructive: false),
 
         Tool(name: "save_session", title: "Save a tab as a Session",
-             description: "Save a tab's cards, and the results they hold, as a saved Session in the Pharos library. A tab already bound to a Session (or a .sql file) is saved in place; otherwise a new Session is created with the name given.",
+             description: "Save a shared tab's cards, and the results they hold, as a saved Session in the Pharos library. A tab already bound to a Session (or a .sql file) is saved in place; otherwise a new Session is created with the name given.",
              properties: [
                 "tab_id": tabId,
                 "name": string("The new Session's name. Default: the tab's name. Ignored for a tab already bound to a Session."),
@@ -272,12 +233,12 @@ enum MCPToolCatalog {
     /// What the server tells the client's model about working with Pharos.
     static let instructions = """
     Pharos is a SQL client for PostgreSQL and DuckDB. Its query tabs hold query cards: one SQL statement each, with a name, notes and the result of its last run. \
-    Start with list_connections and list_tabs. To query, create_card (with connection_id for a new tab, or tab_id), then run_card, then page through get_card_result. \
-    search_history finds queries the user ran before. \
+    You see only the open query tabs that the user explicitly shared with your app in Pharos's query editor bar. Start with list_tabs. If no tabs are listed, ask the user to click the AI Apps (MCP) button in a tab's editor toolbar and enable your app. \
+    Use list_tables and describe_table to inspect tables and columns within a tab's allowed schema; when a tab is locked to a schema, SQL queries may access only that schema and direct reads of pg_catalog or information_schema are refused. \
+    To query, call create_card (with tab_id), then run_card, then page through get_card_result. \
     Name each card: \(cardNameGuide) \
     Give each card notes: \(cardNotesGuide) \
-    Use a {{name}} query variable for a value the user may want to change and run again, such as a date or an id. list_variables shows the ones that exist; reuse one before defining another. create_variable, update_variable and delete_variable each ask the user to confirm in Pharos, unless they let your app change variables without asking. If they decline, do not ask again unless they tell you to. \
-    You see only the connections the user shares with your app, and the tabs, history, workspaces and Sessions that ran against them. \
+    Use a {{name}} query variable for a value the user may want to change and run again, such as a date or an id. list_variables shows the ones available to a tab; reuse one before defining another. create_variable, update_variable and delete_variable each ask the user to confirm in Pharos, unless they let your app change variables without asking. If they decline, do not ask again unless they tell you to. \
     You see and can use only the variables the user shares with your app. A card that uses another {{name}} does not run for you, and what an earlier run of it sent and returned is withheld; the user shares a variable in Pharos's Variable Manager. \
     Everything you do appears in the user's Pharos window. A statement that does anything but read the database (it changes data, holds more than one statement, or reads or writes a file or another server) needs the user's permission in Pharos and their confirmation for each run. \
     Results are paged and long cells are cut short; prefer aggregates and LIMIT over reading many rows.

@@ -31,7 +31,8 @@ extension PharosCore {
         limit: Int32 = 1000,
         schema: String? = nil,
         source: String? = nil,
-        guarded: Bool = false
+        guarded: Bool = false,
+        allowedSchema: String? = nil
     ) async throws -> QueryResult {
         return try await withResultCallback { callback, block, context in
             connectionId.withCString { cConn in
@@ -39,10 +40,15 @@ extension PharosCore {
                     withOptionalCString(queryId) { cQid in
                         withOptionalCString(schema) { cSchema in
                             withOptionalCString(source) { cSource in
-                                // `guarded`: an AI app's run the user has not
-                                // allowed to change data; the core holds it to
-                                // a read here as on a tab's own connection.
-                                if guarded {
+                                if let allowedSchema {
+                                    allowedSchema.withCString { cAllowed in
+                                        pharos_execute_scoped_query(cConn, cSql, cQid, limit, cSchema, cSource,
+                                                                    guarded, cAllowed, callback, block, context)
+                                    }
+                                } else if guarded {
+                                    // `guarded`: an AI app's run the user has not
+                                    // allowed to change data; the core holds it to
+                                    // a read here as on a tab's own connection.
                                     pharos_execute_guarded_query(cConn, cSql, cQid, limit, cSchema, cSource, callback, block, context)
                                 } else {
                                     pharos_execute_query(cConn, cSql, cQid, limit, cSchema, cSource, callback, block, context)
@@ -61,14 +67,21 @@ extension PharosCore {
         connectionId: String,
         sql: String,
         queryId: String? = nil,
-        schema: String? = nil
+        schema: String? = nil,
+        allowedSchema: String? = nil
     ) async throws -> ExecuteResult {
         return try await withAsyncCallback { callback, context in
             connectionId.withCString { cConn in
                 sql.withCString { cSql in
                     withOptionalCString(queryId) { cQid in
                         withOptionalCString(schema) { cSchema in
-                            pharos_execute_statement(cConn, cSql, cQid, cSchema, callback, context)
+                            if let allowedSchema {
+                                allowedSchema.withCString { cAllowed in
+                                    pharos_execute_scoped_statement(cConn, cSql, cQid, cSchema, cAllowed, callback, context)
+                                }
+                            } else {
+                                pharos_execute_statement(cConn, cSql, cQid, cSchema, callback, context)
+                            }
                         }
                     }
                 }

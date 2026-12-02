@@ -96,10 +96,15 @@ final class MCPServerController {
     var statusText: String {
         if let lastError { return String(localized: "The server could not start: \(lastError)") }
         guard isRunning else { return String(localized: "Off. AI apps cannot reach Pharos.") }
-        let shared = AppStateManager.shared.connections.filter { $0.mcpAccess != .off }.count
+        let approvedIds = Set(AppStateManager.shared.settings.security.mcpApps
+            .filter { $0.trust == .local || $0.trust == .cloud }
+            .map(\.id))
+        let shared = AppStateManager.shared.sessions.flatMap(\.tabs).filter { tab in
+            tab.connectionId != nil && tab.mcpAllowedAppIds.contains(where: approvedIds.contains)
+        }.count
         let sharing = shared == 0
-            ? String(localized: "No connection is shared yet: choose who may use a connection under “AI apps” in File ▸ Manage Connections….")
-            : CountedNounText.phrase(shared, "connection") + " " + String(localized: "shared.")
+            ? String(localized: "No tab is shared yet: click the AI Apps button in a query tab's toolbar to allow an app.")
+            : CountedNounText.phrase(shared, "tab") + " " + String(localized: "shared.")
                 + " " + Self.sharedVariablesText(QueryVariableStore.shared.variables.filter { $0.mcpAccess != .off }.count)
         let names = Array(Set(clients.map(\.displayName))).sorted()
         if names.isEmpty { return String(localized: "On. No AI app is connected.") + " " + sharing }
@@ -112,9 +117,10 @@ final class MCPServerController {
 extension MCPServerController {
 
     /// What a tool call from `client` may do: refused, or run as a Local or
-    /// a Cloud app. An app seen for the first time is recorded Not approved
-    /// (Settings ▸ Security & Privacy ▸ AI Apps) and the user is told.
-    func admit(_ client: MCPClientInfo) throws -> Bool {
+    /// a Cloud app with its verified signature id (`appId`). An app seen for
+    /// the first time is recorded Not approved (Settings ▸ Security & Privacy
+    /// ▸ AI Apps) and the user is told.
+    func admit(_ client: MCPClientInfo) throws -> (appId: String, isLocal: Bool) {
         guard let app = client.app else {
             throw MCPToolError.refused("Pharos cannot tell which app started `Pharos --mcp`: it was started from Terminal or another system program and not from an app, or the program that connected is not this copy of Pharos (after an update, quit Pharos and open it again). Pharos works only with apps it can identify by their signature.")
         }
@@ -131,8 +137,8 @@ extension MCPServerController {
             throw MCPToolError.refused("The user has not approved \(app.name) to use Pharos yet. Pharos has asked them. " + approval)
         }
         switch record.trust {
-        case .local: return true
-        case .cloud: return false
+        case .local: return (app.id, true)
+        case .cloud: return (app.id, false)
         case .unapproved:
             askForApproval(app)
             throw MCPToolError.refused("The user has not approved \(app.name) to use Pharos yet. " + approval)
@@ -156,18 +162,21 @@ extension MCPServerController {
     }
 }
 
-/// The tier of the tool call running now: an app the user marked Local, or
-/// Cloud. Task-local, because calls from two apps can interleave.
+/// The tier and verified identity of the tool call running now. Task-local,
+/// because calls from two apps can interleave.
 enum MCPCallContext {
     @TaskLocal static var isLocal = false
+    @TaskLocal static var appId = ""
 }
 
 /// Tool calls from the socket, carried onto the main actor.
 final class MCPAppHost: MCPToolHost {
     func callTool(name: String, arguments: MCPArguments, client: MCPClientInfo) async throws -> JSONValue {
-        let isLocal = try await MainActor.run { try MCPServerController.shared.admit(client) }
+        let (appId, isLocal) = try await MainActor.run { try MCPServerController.shared.admit(client) }
         return try await MCPCallContext.$isLocal.withValue(isLocal) {
-            try await MCPToolHandlers.call(name, arguments, client: client)
+            try await MCPCallContext.$appId.withValue(appId) {
+                try await MCPToolHandlers.call(name, arguments, client: client)
+            }
         }
     }
 }

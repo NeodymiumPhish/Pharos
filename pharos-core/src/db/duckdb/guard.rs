@@ -34,6 +34,9 @@ use serde_json::Value;
 /// The start of every refusal, for the app that asked.
 pub const REFUSAL: &str = "Pharos runs a statement for an AI app without asking the user only when it reads the database and nothing else.";
 
+/// The start of every refusal when an MCP tab is locked to a single schema.
+pub const SCHEMA_REFUSAL: &str = "Pharos restricts this tab to a single schema.";
+
 /// How the user lets the statement through.
 const ALLOW: &str = "The user can allow it in Pharos: Settings ▸ Security & Privacy ▸ AI apps that can change data. Pharos then asks them about each run.";
 
@@ -48,19 +51,86 @@ const SCALAR_FUNCTIONS: &[&str] = &["nextval", "getenv"];
 const TABLE_REFS: &[&str] =
     &["BASE_TABLE", "SUBQUERY", "JOIN", "TABLE_FUNCTION", "EXPRESSION_LIST", "EMPTY", "SHOW_REF", "PIVOT", "CTE"];
 
+#[derive(Clone)]
+struct SchemaScope {
+    display: String,
+    catalog: String,
+    schema: String,
+    is_attached: bool,
+}
+
+impl SchemaScope {
+    fn resolve(conn: &Connection, raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let home_db: String = conn
+            .query_row("SELECT current_database()", [], |r| r.get(0))
+            .unwrap_or_else(|_| "memory".to_string());
+        if let Some((cat, sch)) = trimmed.split_once('.') {
+            return Ok(Self {
+                display: trimmed.to_string(),
+                catalog: cat.to_string(),
+                schema: sch.to_string(),
+                is_attached: !cat.eq_ignore_ascii_case(&home_db),
+            });
+        }
+        Ok(Self {
+            display: trimmed.to_string(),
+            catalog: home_db,
+            schema: trimmed.to_string(),
+            is_attached: false,
+        })
+    }
+
+    fn refusal(&self, why: &str) -> String {
+        format!("{SCHEMA_REFUSAL} {why} This tab is locked to schema “{}”.", self.display)
+    }
+}
+
 fn refusal(why: &str) -> String {
     format!("{REFUSAL} This one {why}. {ALLOW}")
 }
 
-/// Refuse `sql` unless it is one statement that reads the database only.
-pub fn check(conn: &Connection, sql: &str) -> Result<(), String> {
+/// Refuse `sql` unless it is one statement that reads the database only (and
+/// stays within `allowed_schema` when given).
+pub fn check(conn: &Connection, sql: &str, allowed_schema: Option<&str>) -> Result<(), String> {
     let stmts = super::exec::statements(sql);
     let [statement] = stmts.as_slice() else {
         return Err(refusal("holds more than one statement"));
     };
+    let scope = match allowed_schema.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(SchemaScope::resolve(conn, raw)?),
+        None => None,
+    };
     let tree = parse(conn, explained(statement))?;
-    let mut guard = Guard { conn, views: HashSet::new(), functions: HashSet::new(), depth: 0 };
+    let mut guard = Guard { conn, views: HashSet::new(), functions: HashSet::new(), ctes: HashSet::new(), depth: 0, scope };
     guard.walk(&tree)
+}
+
+/// Defense-in-depth schema check for user-confirmed writes on DuckDB.
+pub fn check_write_schema(conn: &Connection, sql: &str, allowed_schema: &str) -> Result<(), String> {
+    let scope = SchemaScope::resolve(conn, allowed_schema)?;
+    for stmt in super::exec::statements(sql) {
+        let lower = stmt.trim_start().to_ascii_lowercase();
+        if lower.starts_with("use ")
+            || lower.starts_with("attach ")
+            || lower.starts_with("detach ")
+            || ((lower.starts_with("set ") || lower.starts_with("reset ")) && lower.contains("search_path"))
+        {
+            return Err(scope.refusal("Changing search_path or attaching databases is not allowed."));
+        }
+        if let Ok(tree) = parse(conn, explained(&stmt)) {
+            let mut guard = Guard {
+                conn,
+                views: HashSet::new(),
+                functions: HashSet::new(),
+                ctes: HashSet::new(),
+                depth: 0,
+                scope: Some(scope.clone()),
+            };
+            guard.walk(&tree)?;
+        }
+    }
+    Ok(())
 }
 
 /// Views inside views inside views: deeper than this is refused.
@@ -73,7 +143,10 @@ struct Guard<'a> {
     views: HashSet<String>,
     /// The function names already found not to be the user's macros.
     functions: HashSet<String>,
+    /// CTE names visible in the current query AST.
+    ctes: HashSet<String>,
     depth: usize,
+    scope: Option<SchemaScope>,
 }
 
 /// The statement an `EXPLAIN [ANALYZE] [(options)]` explains: it is what
@@ -129,6 +202,13 @@ fn walk(&mut self, value: &Value) -> Result<(), String> {
     match value {
         Value::Array(items) => items.iter().try_for_each(|v| self.walk(v)),
         Value::Object(node) => {
+            if let Some(entries) = node.get("cte_map").and_then(|m| m.get("map")).and_then(Value::as_array) {
+                for entry in entries {
+                    if let Some(key) = entry.get("key").and_then(Value::as_str) {
+                        self.ctes.insert(key.to_ascii_lowercase());
+                    }
+                }
+            }
             let kind = text(node, "type");
             // A table reference carries `sample` and `alias`; a query node
             // has `sample` alone, an expression `alias` and a `class`.
@@ -139,7 +219,8 @@ fn walk(&mut self, value: &Value) -> Result<(), String> {
                 }
                 match kind {
                     "BASE_TABLE" => self.check_table(node)?,
-                    "TABLE_FUNCTION" => check_table_function(node)?,
+                    "TABLE_FUNCTION" => check_table_function(node, self.scope.as_ref())?,
+                    "SHOW_REF" => self.check_show_ref(node)?,
                     _ => {}
                 }
             }
@@ -253,16 +334,90 @@ fn view_query(definition: &str) -> Option<&str> {
     None
 }
 
-fn check_table_function(node: &serde_json::Map<String, Value>) -> Result<(), String> {
+impl Guard<'_> {
+fn check_show_ref(&mut self, node: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(scope) = self.scope.clone() else { return Ok(()) };
+    if node.get("query").is_some_and(|q| !q.is_null()) {
+        // e.g. `SUMMARIZE SELECT ...` or `DESCRIBE SELECT ...`: `walk` checks the query.
+        return Ok(());
+    }
+    let show_type = text(node, "show_type");
+    let catalog = text(node, "catalog_name");
+    let schema = text(node, "schema_name");
+    let table = text(node, "table_name");
+    if (show_type.eq_ignore_ascii_case("DESCRIBE") || show_type.eq_ignore_ascii_case("SUMMARY"))
+        && !table.is_empty()
+        && !table.starts_with("__")
+    {
+        if !catalog.is_empty() && !catalog.eq_ignore_ascii_case(&scope.catalog) {
+            return Err(scope.refusal(&format!("Cross-database references (“{catalog}”) are not allowed.")));
+        }
+        if !schema.is_empty() && !schema.eq_ignore_ascii_case(&scope.schema) {
+            return Err(scope.refusal(&format!("Cannot access schema “{schema}”.")));
+        }
+        if catalog.is_empty() && schema.is_empty() {
+            self.check_unqualified_in_scope(table, &scope)?;
+        }
+        return Ok(());
+    }
+    Err(scope.refusal("Catalog SHOW statements are blocked; use list_tables and describe_table instead."))
+}
+
+fn check_unqualified_in_scope(&self, table: &str, scope: &SchemaScope) -> Result<(), String> {
+    if self.ctes.contains(&table.to_ascii_lowercase()) {
+        return Ok(());
+    }
+    let in_scope: bool = self
+        .conn
+        .query_row(
+            "SELECT count(*) > 0 FROM ( \
+                 SELECT database_name AS d, schema_name AS s, table_name AS t FROM duckdb_tables() \
+                 UNION ALL SELECT database_name, schema_name, view_name FROM duckdb_views()) \
+             WHERE lower(t) = lower(?1) AND lower(d) = lower(?2) AND lower(s) = lower(?3)",
+            [table, scope.catalog.as_str(), scope.schema.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if in_scope {
+        return Ok(());
+    }
+    let in_other: bool = self
+        .conn
+        .query_row(
+            "SELECT count(*) > 0 FROM ( \
+                 SELECT table_name AS t FROM duckdb_tables() \
+                 UNION ALL SELECT view_name FROM duckdb_views()) \
+             WHERE lower(t) = lower(?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if in_other {
+        return Err(scope.refusal(&format!("Cannot access “{table}” outside schema “{}”.", scope.display)));
+    }
+    Ok(())
+}
+}
+
+fn check_table_function(node: &serde_json::Map<String, Value>, scope: Option<&SchemaScope>) -> Result<(), String> {
     let name = node
         .get("function")
         .and_then(Value::as_object)
         .map(|f| text(f, "function_name").to_ascii_lowercase())
         .unwrap_or_default();
+    if TABLE_FUNCTIONS.contains(&name.as_str()) {
+        return Ok(());
+    }
     // DuckDB's own catalog and storage readers: `duckdb_tables()`,
-    // `pragma_table_info('t')`. Stored secrets are not for an app to list.
+    // `pragma_table_info('t')`. Blocked when locked to a single schema so
+    // other schemas cannot be enumerated.
     let catalog_reader = (name.starts_with("duckdb_") && name != "duckdb_secrets") || name.starts_with("pragma_");
-    if TABLE_FUNCTIONS.contains(&name.as_str()) || catalog_reader {
+    if catalog_reader {
+        if let Some(scope) = scope {
+            return Err(scope.refusal(&format!(
+                "Catalog function {name}() is blocked; use list_tables and describe_table instead."
+            )));
+        }
         return Ok(());
     }
     let shown = if name.is_empty() { "a table function".to_string() } else { format!("{name}()") };
@@ -280,9 +435,35 @@ impl Guard<'_> {
 fn check_table(&mut self, node: &serde_json::Map<String, Value>) -> Result<(), String> {
     let conn = self.conn;
     let (catalog, schema, table) = (text(node, "catalog_name"), text(node, "schema_name"), text(node, "table_name"));
+    if let Some(scope) = &self.scope {
+        if !catalog.is_empty() && !catalog.eq_ignore_ascii_case(&scope.catalog) {
+            return Err(scope.refusal(&format!("Cross-database references (“{catalog}”) are not allowed.")));
+        }
+        if scope.is_attached && catalog.is_empty() && !schema.is_empty() {
+            return Err(scope.refusal(&format!("Cannot access home database schema “{schema}”.")));
+        }
+        if !schema.is_empty() && !schema.eq_ignore_ascii_case(&scope.schema) {
+            if schema.eq_ignore_ascii_case("pg_catalog") || schema.eq_ignore_ascii_case("information_schema") {
+                return Err(scope.refusal(&format!(
+                    "Direct queries against “{schema}” are blocked; use list_tables and describe_table instead."
+                )));
+            }
+            return Err(scope.refusal(&format!("Cannot access schema “{schema}”.")));
+        }
+    }
     // A view is what its query reads.
-    self.check_views(catalog, schema, table)?;
+    let (view_cat, view_sch) = match &self.scope {
+        Some(scope) => (
+            if catalog.is_empty() { scope.catalog.clone() } else { catalog.to_string() },
+            if schema.is_empty() { scope.schema.clone() } else { schema.to_string() },
+        ),
+        None => (catalog.to_string(), schema.to_string()),
+    };
+    self.check_views(&view_cat, &view_sch, table)?;
     if catalog.is_empty() && schema.is_empty() && is_plain(table) {
+        if let Some(scope) = self.scope.clone() {
+            self.check_unqualified_in_scope(table, &scope)?;
+        }
         // A table, a view or a CTE; if it is none of them the run fails.
         return Ok(());
     }
@@ -332,14 +513,27 @@ mod tests {
     }
 
     fn allowed(c: &Connection, sql: &str) {
-        if let Err(e) = check(c, sql) {
+        if let Err(e) = check(c, sql, None) {
             panic!("refused: {sql}\n{e}");
         }
     }
 
     fn refused(c: &Connection, sql: &str) -> String {
-        match check(c, sql) {
+        match check(c, sql, None) {
             Ok(()) => panic!("allowed: {sql}"),
+            Err(e) => e,
+        }
+    }
+
+    fn allowed_in_schema(c: &Connection, sql: &str, schema: &str) {
+        if let Err(e) = check(c, sql, Some(schema)) {
+            panic!("refused in {schema}: {sql}\n{e}");
+        }
+    }
+
+    fn refused_in_schema(c: &Connection, sql: &str, schema: &str) -> String {
+        match check(c, sql, Some(schema)) {
+            Ok(()) => panic!("allowed in {schema}: {sql}"),
             Err(e) => e,
         }
     }
@@ -520,5 +714,44 @@ mod tests {
         refused(&c, "SELECT 1; DELETE FROM t");
         let left: i64 = c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn allowed_schema_isolates_tables_views_and_catalogs() {
+        let c = conn();
+        c.execute_batch(
+            "CREATE VIEW s.safe_v AS SELECT * FROM s.u; \
+             CREATE VIEW s.leak_v AS SELECT * FROM main.t; \
+             ATTACH ':memory:' AS other_db; \
+             CREATE SCHEMA other_db.s; \
+             CREATE TABLE other_db.s.ext(i INTEGER);",
+        )
+        .unwrap();
+
+        allowed_in_schema(&c, "SELECT * FROM u", "s");
+        allowed_in_schema(&c, "SELECT * FROM s.u", "s");
+        allowed_in_schema(&c, "SELECT * FROM memory.s.u", "s");
+        allowed_in_schema(&c, "SELECT * FROM s.safe_v", "s");
+        allowed_in_schema(&c, "SELECT * FROM range(3)", "s");
+
+        for sql in [
+            "SELECT * FROM main.t",
+            "SELECT * FROM data.csv",
+            "SELECT * FROM s.leak_v",
+            "SELECT * FROM information_schema.tables",
+            "SELECT * FROM pg_catalog.pg_class",
+            "SELECT * FROM duckdb_tables()",
+            "SELECT * FROM pragma_table_info('u')",
+            "SELECT * FROM other_db.s.ext",
+            "SHOW ALL TABLES",
+            "SHOW DATABASES",
+        ] {
+            let why = refused_in_schema(&c, sql, "s");
+            assert!(why.starts_with(SCHEMA_REFUSAL), "{sql}\n{why}");
+        }
+
+        // Attached DB schema scope (`other_db.s`) allows only `other_db.s`.
+        allowed_in_schema(&c, "SELECT * FROM other_db.s.ext", "other_db.s");
+        assert!(refused_in_schema(&c, "SELECT * FROM s.u", "other_db.s").starts_with(SCHEMA_REFUSAL));
     }
 }

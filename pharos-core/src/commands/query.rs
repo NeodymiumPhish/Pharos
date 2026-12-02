@@ -678,14 +678,33 @@ pub async fn execute_query_with(
     guarded: bool,
     state: &AppState,
 ) -> Result<QueryResult, String> {
+    execute_query_scoped(connection_id, sql, query_id, limit, schema, source, guarded, None, state).await
+}
+
+/// `execute_query_with`, optionally locking an MCP tab run to `allowed_schema`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_query_scoped(
+    connection_id: String,
+    sql: String,
+    query_id: Option<String>,
+    limit: Option<u32>,
+    schema: Option<String>,
+    source: Option<String>,
+    guarded: bool,
+    allowed_schema: Option<String>,
+    state: &AppState,
+) -> Result<QueryResult, String> {
     if state.engine_of(&connection_id) == crate::models::Engine::Duckdb {
-        return super::duck::execute_query_with(connection_id, sql, query_id, limit, schema, source, guarded, state).await;
+        return super::duck::execute_query_scoped(
+            connection_id, sql, query_id, limit, schema, source, guarded, allowed_schema, state,
+        ).await;
     }
     if guarded {
         if let Some(refusal) = super::tab_session::guarded_refusal_for(&sql) {
             return Err(refusal);
         }
     }
+    let allowed_ref = allowed_schema.as_deref().filter(|s| !s.is_empty());
     let pool = state.require_pool(&connection_id)?;
 
     let limit = limit.unwrap_or(1000);
@@ -759,6 +778,19 @@ pub async fn execute_query_with(
                 format_db_error(&e)
             ));
         }
+    } else if allowed_ref.is_some() {
+        if let Err(e) = (&mut *conn).execute(sqlx::raw_sql("BEGIN")).await {
+            reset_statement_timeout(&mut conn).await;
+            return Err(format_db_error(&e));
+        }
+    }
+
+    if let Some(allowed) = allowed_ref {
+        if let Err(e) = super::tab_session::apply_strict_schema_and_check(&mut conn, &sql, allowed).await {
+            let _ = (&mut *conn).execute(sqlx::raw_sql("ROLLBACK")).await;
+            reset_statement_timeout(&mut conn).await;
+            return Err(e);
+        }
     }
 
     let ReadOutcome { rows, error: fetch_error, cancelled: was_cancelled } =
@@ -772,8 +804,9 @@ pub async fn execute_query_with(
     }
     // The guard's own transaction ends here, whatever the statement did. A
     // cut-off result's connection is closed below, which ends it as well.
-    if guarded && !has_more {
-        let _ = (&mut *conn).execute(sqlx::raw_sql("ROLLBACK")).await;
+    if (guarded || allowed_ref.is_some()) && !has_more {
+        let end = if guarded || fetch_error.is_some() { "ROLLBACK" } else { "COMMIT" };
+        let _ = (&mut *conn).execute(sqlx::raw_sql(end)).await;
     }
     let left = if has_more { RunLeft::Clean } else { finish_user_sql(&mut conn).await };
 
@@ -1259,9 +1292,21 @@ pub async fn execute_statement(
     schema: Option<String>,
     state: &AppState,
 ) -> Result<ExecuteResult, String> {
+    execute_statement_scoped(connection_id, sql, query_id, schema, None, state).await
+}
+
+pub async fn execute_statement_scoped(
+    connection_id: String,
+    sql: String,
+    query_id: Option<String>,
+    schema: Option<String>,
+    allowed_schema: Option<String>,
+    state: &AppState,
+) -> Result<ExecuteResult, String> {
     if state.engine_of(&connection_id) == crate::models::Engine::Duckdb {
-        return super::duck::execute_statement(connection_id, sql, query_id, schema, state).await;
+        return super::duck::execute_statement_scoped(connection_id, sql, query_id, schema, allowed_schema, state).await;
     }
+    let allowed_ref = allowed_schema.as_deref().filter(|s| !s.is_empty());
     let pool = state.require_pool(&connection_id)?;
 
     let start = Instant::now();
@@ -1315,6 +1360,18 @@ pub async fn execute_statement(
         return Err(QUERY_CANCELLED.to_string());
     }
 
+    if let Some(allowed) = allowed_ref {
+        if let Err(e) = (&mut *conn).execute(sqlx::raw_sql("BEGIN")).await {
+            reset_statement_timeout(&mut conn).await;
+            return Err(format_db_error(&e));
+        }
+        if let Err(e) = super::tab_session::apply_strict_schema_and_check(&mut conn, &sql, allowed).await {
+            let _ = (&mut *conn).execute(sqlx::raw_sql("ROLLBACK")).await;
+            reset_statement_timeout(&mut conn).await;
+            return Err(e);
+        }
+    }
+
     // The statement OR the cancel, whichever comes first.
     let outcome = {
         let run = (&mut *conn).execute(sqlx::raw_sql(&sql));
@@ -1329,6 +1386,10 @@ pub async fn execute_statement(
         stop_unread_statement(pool.clone(), conn, backend_pid);
         return Err(QUERY_CANCELLED.to_string());
     };
+    if allowed_ref.is_some() {
+        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        let _ = (&mut *conn).execute(sqlx::raw_sql(end)).await;
+    }
     let left = finish_user_sql(&mut conn).await;
     let result = result.map_err(|e| with_transaction_note(format_db_error(&e), left))?;
     if left == RunLeft::OpenTransaction {

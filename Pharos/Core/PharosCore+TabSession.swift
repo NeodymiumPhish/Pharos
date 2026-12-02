@@ -23,6 +23,8 @@ private struct SessionRunBody: Encodable {
     /// An AI app's run the user has not allowed to change data: the core
     /// holds it to a read of the database (`MCPStatementPolicy`).
     let guarded: Bool
+    /// When non-nil, an AI app's run is forcibly restricted to this single schema.
+    let allowedSchema: String?
 }
 
 extension PharosCore {
@@ -50,26 +52,28 @@ extension PharosCore {
     }
 
     private static func runBody(_ t: TabSessionTarget, sql: String, limit: Int32?, source: String?, aux: Bool,
-                                guarded: Bool = false) -> SessionRunBody {
+                                guarded: Bool = false, allowedSchema: String? = nil) -> SessionRunBody {
         SessionRunBody(sessionId: t.sessionId, connectionId: t.connectionId, schema: t.schema, queryId: t.queryId,
-                       sql: sql, limit: limit, source: source, aux: aux, guarded: guarded)
+                       sql: sql, limit: limit, source: source, aux: aux, guarded: guarded, allowedSchema: allowedSchema)
     }
 
     /// Run a card's row-returning statement on its tab's connection.
     static func sessionExecuteQuery(
         _ target: TabSessionTarget, sql: String, limit: Int32 = 1000, source: String? = nil, aux: Bool = false,
-        guarded: Bool = false
+        guarded: Bool = false, allowedSchema: String? = nil
     ) async throws -> SessionResult<QueryResult> {
-        try await sessionRowsCall(runBody(target, sql: sql, limit: limit, source: source, aux: aux, guarded: guarded)) {
+        try await sessionRowsCall(runBody(target, sql: sql, limit: limit, source: source, aux: aux,
+                                          guarded: guarded, allowedSchema: allowedSchema)) {
             pharos_session_execute_query($0, $1, $2, $3)
         }
     }
 
     /// Run a card's other statement on its tab's connection.
     static func sessionExecuteStatement(
-        _ target: TabSessionTarget, sql: String, source: String? = nil
+        _ target: TabSessionTarget, sql: String, source: String? = nil, allowedSchema: String? = nil
     ) async throws -> SessionResult<ExecuteResult> {
-        try await sessionCall(runBody(target, sql: sql, limit: nil, source: source, aux: false)) {
+        try await sessionCall(runBody(target, sql: sql, limit: nil, source: source, aux: false,
+                                      allowedSchema: allowedSchema)) {
             pharos_session_execute_statement($0, $1, $2)
         }
     }

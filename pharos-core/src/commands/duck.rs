@@ -199,15 +199,27 @@ pub async fn execute_query(connection_id: String, sql: String, query_id: Option<
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_query_with(connection_id: String, sql: String, query_id: Option<String>, limit: Option<u32>,
                                 schema: Option<String>, source: Option<String>, guarded: bool, state: &AppState) -> Result<QueryResult, String> {
+    execute_query_scoped(connection_id, sql, query_id, limit, schema, source, guarded, None, state).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_query_scoped(connection_id: String, sql: String, query_id: Option<String>, limit: Option<u32>,
+                                  schema: Option<String>, source: Option<String>, guarded: bool,
+                                  allowed_schema: Option<String>, state: &AppState) -> Result<QueryResult, String> {
     let limit = limit.unwrap_or(1000) as usize;
     let start = Instant::now();
     let text = sql.clone();
+    let allowed = allowed_schema.clone();
     let rows = on_fresh(state, &connection_id, schema.clone(), query_id, query_timeout_seconds(state), move |c| {
-        // An AI app's run the user has not allowed to change data.
-        if guarded {
-            crate::db::duckdb::guard::check(c, &text)?;
-        }
-        exec::query_text(c, &text, Some(limit), 0)
+        super::duck_session::run_with_allowed_schema(c, allowed.as_deref(), |c| {
+            // An AI app's run the user has not allowed to change data.
+            if guarded {
+                crate::db::duckdb::guard::check(c, &text, allowed.as_deref())?;
+            } else if let Some(s) = allowed.as_deref().filter(|s| !s.trim().is_empty()) {
+                crate::db::duckdb::guard::check_write_schema(c, &text, s)?;
+            }
+            exec::query_text(c, &text, Some(limit), 0)
+        })
     }).await?;
     let execution_time_ms = start.elapsed().as_millis() as u64;
     let row_count = rows.rows.len();
@@ -228,9 +240,22 @@ pub async fn execute_query_with(connection_id: String, sql: String, query_id: Op
 
 pub async fn execute_statement(connection_id: String, sql: String, query_id: Option<String>, schema: Option<String>,
                                state: &AppState) -> Result<ExecuteResult, String> {
+    execute_statement_scoped(connection_id, sql, query_id, schema, None, state).await
+}
+
+pub async fn execute_statement_scoped(connection_id: String, sql: String, query_id: Option<String>, schema: Option<String>,
+                                      allowed_schema: Option<String>, state: &AppState) -> Result<ExecuteResult, String> {
     let start = Instant::now();
     let text = sql.clone();
-    let rows_affected = on_fresh(state, &connection_id, schema.clone(), query_id, query_timeout_seconds(state), move |c| exec::execute_text(c, &text)).await?;
+    let allowed = allowed_schema.clone();
+    let rows_affected = on_fresh(state, &connection_id, schema.clone(), query_id, query_timeout_seconds(state), move |c| {
+        super::duck_session::run_with_allowed_schema(c, allowed.as_deref(), |c| {
+            if let Some(s) = allowed.as_deref().filter(|s| !s.trim().is_empty()) {
+                crate::db::duckdb::guard::check_write_schema(c, &text, s)?;
+            }
+            exec::execute_text(c, &text)
+        })
+    }).await?;
     let execution_time_ms = start.elapsed().as_millis() as u64;
     let entry = history_entry(state, &connection_id, &sql, &schema, None, rows_affected as i64, execution_time_ms, None);
     let id = entry.id.clone();

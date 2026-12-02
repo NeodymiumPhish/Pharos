@@ -114,19 +114,20 @@ class ContentViewController: NSViewController {
     /// Each editor tab's runs, one at a time: every card of a tab runs on the
     /// tab's connection in turn (`CardRunQueue`).
     private var runQueues: [String: CardRunQueue] = [:]
+    struct AgentRunRequest {
+        let client: MCPClientInfo
+        let appId: String
+        let isLocal: Bool
+        let unconfirmed: Bool
+        let allowedSchema: String?
+        let connectionId: String
+    }
+
     /// Cards an MCP client asked to run (`MCPToolHandlers.runCard`), until
     /// their job starts. Their destructive statements are confirmed whatever
     /// Settings ▸ Query ▸ Safety says: an AI app is not the user at the
     /// keyboard.
-    var agentRunCardIds: [String: MCPClientInfo] = [:]
-    /// Those of `agentRunCardIds` whose app the user lets change data without
-    /// asking (Settings ▸ Security & Privacy). Decided when the client asks,
-    /// since only its own call knows whether the app is Local.
-    var agentUnconfirmedCardIds: Set<String> = []
-    /// Those of `agentRunCardIds` whose app the user marked Local. The run is
-    /// filled in only with the variables shared with that tier
-    /// (`MCPVariableAccess`), decided when the client asks, as above.
-    var agentLocalCardIds: Set<String> = []
+    var agentRunRequests: [String: AgentRunRequest] = [:]
     /// Tabs whose DuckDB cards changed the catalog since the last refresh (N1).
     private var catalogChangedTabs: Set<String> = []
 
@@ -1760,25 +1761,36 @@ class ContentViewController: NSViewController {
         }
         runningJobs[job.id] = (tabId, nil)
 
-        // A run an MCP client asked for is filled in only with the variables
-        // the user shares with its app. `MCPToolHandlers.runCard` checked that
-        // when it was asked, but the card's SQL or a variable's "AI apps"
-        // choice may have changed while the job waited in the queue.
+        // A run an MCP client asked for must still be authorized on this tab
+        // and its connection/schema at start time, and is filled in only with
+        // the variables the user shares with its app.
+        let agentRequest = agentRunRequests[card.id]
+        if let req = agentRequest {
+            let currentSchema = MCPAccessPolicy.effectiveAllowedSchema(
+                tabSchema: tab.schemaName,
+                restrictToSchema: tab.mcpRestrictToSchema
+            )
+            let stillAuthorized = MCPAccessPolicy.allowsTab(
+                connectionId: connectionId,
+                allowedAppIds: tab.mcpAllowedAppIds,
+                appId: req.appId
+            ) && req.connectionId == connectionId && currentSchema == req.allowedSchema
+            if !stillAuthorized {
+                clearAgentMarks(forCard: card.id)
+                showAgentNotice(String(localized: "\(req.client.displayName)'s run was cancelled because the tab's MCP access or schema changed."))
+                finishJob(job.id, inTab: tabId, .cancelled)
+                return
+            }
+        }
         var variables = QueryVariableStore.shared.available(for: connectionId)
-        let askedByAgent = agentRunCardIds[card.id]
-        if askedByAgent != nil {
-            let isLocal = agentLocalCardIds.contains(card.id)
-            variables = MCPVariableAccess.usable(
-                variables, isLocal: isLocal,
-                allowed: MCPVariableAccess.sharedConnectionIds(isLocal: isLocal, connections: stateManager.connections))
+        if let req = agentRequest {
+            variables = MCPVariableAccess.usable(variables, isLocal: req.isLocal, allowed: [connectionId])
         }
         let rendered = VariableSubstitutor.render(card.sql, with: variables)
         if !rendered.unresolved.isEmpty || !rendered.invalid.isEmpty {
-            if let askedByAgent {
-                // Not the Variable Manager in front of the user: they did not
-                // ask for this run. The client reads the card's status.
+            if let req = agentRequest {
                 clearAgentMarks(forCard: card.id)
-                showAgentNotice(String(localized: "\(askedByAgent.displayName) could not run a card: it uses a variable that is not shared with it."))
+                showAgentNotice(String(localized: "\(req.client.displayName) could not run a card: it uses a variable that is not shared with it."))
             } else {
                 presentVariableError(unresolved: rendered.unresolved, invalid: rendered.invalid, tabId: tabId)
             }
@@ -1792,38 +1804,36 @@ class ContentViewController: NSViewController {
             return
         }
 
-        // Editor-level destructive guard, mirroring the schema browser's.
-        // Checked on the rendered SQL so variable values can't sneak past it.
-        let agent = agentRunCardIds[card.id]
-        let agentIsLocal = agentLocalCardIds.contains(card.id)
-        let unconfirmed = agentUnconfirmedCardIds.contains(card.id) && agent != nil
         clearAgentMarks(forCard: card.id)
 
-        // A run an MCP client asked for goes by `MCPStatementPolicy`, not by
-        // the seven keywords: a plain read runs guarded (the core holds it to
-        // a read); anything else needs "AI apps that can change data" and,
-        // unless the user chose "without asking", their answer here.
-        // "Without asking" is for changes to the database. What reaches
-        // outside it (a file, another server, the engine's settings) is
-        // always asked about.
-        if let agent {
+        // A run an MCP client asked for goes by `MCPStatementPolicy` (and
+        // schema lock, if enabled), not by the seven keywords: a plain read
+        // runs guarded (the core holds it to a read); anything else needs
+        // "AI apps that can change data" and, unless the user chose "without
+        // asking", their answer here.
+        if let req = agentRequest {
+            let agent = req.client
+            let agentIsLocal = req.isLocal
+            let unconfirmed = req.unconfirmed
             let engine = stateManager.connections.first(where: { $0.id == connectionId })?.engine ?? .postgres
             let duckDB = engine == .duckdb
+            if let allowedSchema = req.allowedSchema,
+               MCPStatementPolicy.schemaViolation(in: sql, allowedSchema: allowedSchema, duckDB: duckDB) != nil {
+                showAgentNotice(String(localized: "\(agent.displayName) could not run a card: it accesses a schema outside “\(allowedSchema)”."))
+                session.updateTab(id: tabId) { _ = $0.document.completeRun(ticket, outcome: .cancelled) }
+                finishJob(job.id, inTab: tabId, .cancelled)
+                return
+            }
             let finding = MCPStatementPolicy.finding(in: sql, duckDB: duckDB)
             let reasons = finding.reasons
             let mayChangeData = stateManager.settings.security.mcpWrites.allows(isLocal: agentIsLocal)
             if reasons.isEmpty {
-                // With "without asking", the user has let this app change the
-                // database, which on PostgreSQL is all its guard stops. On
-                // DuckDB the guard is what finds a file behind a table name
-                // or a view, so the run stays guarded and the user is asked.
                 let guarded = duckDB || !(mayChangeData && unconfirmed)
                 sendCardRun(ticket, jobId: job.id, sql: sql, tabId: tabId, connectionId: connectionId,
-                            agentGuard: guarded ? AgentGuard(agent: agent, mayAsk: mayChangeData) : nil)
+                            agentGuard: guarded ? AgentGuard(agent: agent, mayAsk: mayChangeData, allowedSchema: req.allowedSchema) : nil,
+                            allowedSchema: req.allowedSchema)
                 return
             }
-            // `MCPToolHandlers.runCard` refused this when it was asked, but
-            // the card's SQL may have changed while the job waited.
             guard mayChangeData else {
                 showAgentNotice(String(localized: "\(agent.displayName) could not run a card: it does more than read the database."))
                 session.updateTab(id: tabId) { _ = $0.document.completeRun(ticket, outcome: .cancelled) }
@@ -1832,10 +1842,12 @@ class ContentViewController: NSViewController {
             }
             if unconfirmed && finding.outside.isEmpty {
                 Log.ui.info("MCP run from \(agent.displayName, privacy: .public) is not confirmed, as Settings allows")
-                sendCardRun(ticket, jobId: job.id, sql: sql, tabId: tabId, connectionId: connectionId)
+                sendCardRun(ticket, jobId: job.id, sql: sql, tabId: tabId, connectionId: connectionId,
+                            allowedSchema: req.allowedSchema)
                 return
             }
-            confirmAgentRun(agent, reasons: reasons, ticket: ticket, jobId: job.id, sql: sql, tabId: tabId, connectionId: connectionId)
+            confirmAgentRun(agent, reasons: reasons, ticket: ticket, jobId: job.id, sql: sql, tabId: tabId,
+                            connectionId: connectionId, allowedSchema: req.allowedSchema)
             return
         }
         if stateManager.settings.query.confirmDestructive {
@@ -1873,15 +1885,17 @@ class ContentViewController: NSViewController {
     private struct AgentGuard {
         let agent: MCPClientInfo
         let mayAsk: Bool
+        let allowedSchema: String?
     }
 
     /// Ask the user about a run an MCP client asked for that is more than a
     /// read, and send exactly the SQL shown if they allow it.
     private func confirmAgentRun(_ agent: MCPClientInfo, reasons: [String], ticket: CardRunTicket, jobId: String,
-                                 sql: String, tabId: String, connectionId: String) {
+                                 sql: String, tabId: String, connectionId: String, allowedSchema: String? = nil) {
         bringForwardForAgentConfirmation(agent)
         presentDestructiveQueryConfirmation(keywords: reasons, sql: sql, requestedBy: agent, onConfirm: { [weak self] in
-            self?.sendCardRun(ticket, jobId: jobId, sql: sql, tabId: tabId, connectionId: connectionId)
+            self?.sendCardRun(ticket, jobId: jobId, sql: sql, tabId: tabId, connectionId: connectionId,
+                              allowedSchema: allowedSchema)
         }, onCancel: { [weak self] in
             guard let self else { return }
             self.session.updateTab(id: tabId) { _ = $0.document.completeRun(ticket, outcome: .cancelled) }
@@ -1891,7 +1905,7 @@ class ContentViewController: NSViewController {
 
     /// Send a card's rendered SQL and apply what comes back.
     private func sendCardRun(_ ticket: CardRunTicket, jobId: String, sql: String, tabId: String, connectionId: String,
-                             agentGuard: AgentGuard? = nil) {
+                             agentGuard: AgentGuard? = nil, allowedSchema: String? = nil) {
         guard let tab = session.tabs.first(where: { $0.id == tabId }),
               stateManager.status(for: connectionId) == .connected else {
             finishJob(jobId, inTab: tabId, .failed)
@@ -1940,7 +1954,8 @@ class ContentViewController: NSViewController {
                 // its first character (a parenthesised SELECT).
                 if isSelectLike || agentGuard != nil {
                     let outcome = try await CardExecutor.query(target: target, sql: sql, limit: limit,
-                                                               guarded: agentGuard != nil)
+                                                               guarded: agentGuard != nil,
+                                                               allowedSchema: allowedSchema)
                     let result = outcome.result
                     await MainActor.run {
                         self.noteRunRoute(outcome.route, tabId: tabId)
@@ -1958,7 +1973,8 @@ class ContentViewController: NSViewController {
                             outcome: .select(rowCount: result.rowCount), durationMs: result.executionTimeMs)
                     }
                 } else {
-                    let outcome = try await CardExecutor.statement(target: target, sql: sql)
+                    let outcome = try await CardExecutor.statement(target: target, sql: sql,
+                                                                   allowedSchema: allowedSchema)
                     let result = outcome.result
                     await MainActor.run {
                         self.noteRunRoute(outcome.route, tabId: tabId)
@@ -1989,12 +2005,15 @@ class ContentViewController: NSViewController {
                     // showed none (a function that writes, a file DuckDB would
                     // read). Nothing ran. Where the user lets this app change
                     // data, it is theirs to allow, as any other such run.
-                    if let agentGuard, agentGuard.mayAsk, !wasCancelled, message.contains(MCPStatementPolicy.guardRefusal),
+                    if let agentGuard, agentGuard.mayAsk, !wasCancelled,
+                       message.contains(MCPStatementPolicy.guardRefusal),
+                       !message.contains(MCPStatementPolicy.schemaRefusal),
                        self.session.tabs.contains(where: { $0.id == tabId }) {
                         // Not sent: the job waits on the sheet (`runPhase`).
                         self.runningJobs[jobId] = (tabId, nil)
                         self.confirmAgentRun(agentGuard.agent, reasons: [MCPStatementPolicy.unnamedReason], ticket: ticket,
-                                             jobId: jobId, sql: sql, tabId: tabId, connectionId: connectionId)
+                                             jobId: jobId, sql: sql, tabId: tabId, connectionId: connectionId,
+                                             allowedSchema: agentGuard.allowedSchema)
                         return
                     }
                     let failure = QueryFailure(
@@ -2096,9 +2115,7 @@ class ContentViewController: NSViewController {
     /// Forget that an MCP client asked for `cardId`'s run: its job started,
     /// failed before it could, or left the queue.
     private func clearAgentMarks(forCard cardId: String) {
-        agentRunCardIds[cardId] = nil
-        agentUnconfirmedCardIds.remove(cardId)
-        agentLocalCardIds.remove(cardId)
+        agentRunRequests[cardId] = nil
     }
 
     private func presentVariableError(

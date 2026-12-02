@@ -219,6 +219,33 @@ fn schema_sql(schema: &str) -> String {
     }
 }
 
+/// Strict `search_path` for an MCP tab locked to a single schema (no `,main`
+/// fallback).
+pub(crate) fn strict_schema_sql(schema: &str) -> String {
+    let escaped = schema.replace('\'', "''");
+    format!("SET search_path = '{}'", escaped)
+}
+
+pub(crate) fn run_with_allowed_schema<T, F>(c: &Connection, allowed: Option<&str>, work: F) -> Result<T, String>
+where
+    F: FnOnce(&Connection) -> Result<T, String>,
+{
+    let Some(allowed) = allowed.filter(|s| !s.trim().is_empty()) else {
+        return work(c);
+    };
+    let prev: Option<String> = c
+        .query_row("SELECT current_setting('search_path')", [], |r| r.get(0))
+        .ok();
+    c.execute_batch(&strict_schema_sql(allowed))
+        .map_err(|e| format!("Could not lock DuckDB schema to “{allowed}”: {e}"))?;
+    let res = work(c);
+    if let Some(prev_path) = prev {
+        let escaped = prev_path.replace('\'', "''");
+        let _ = c.execute_batch(&format!("SET search_path = '{escaped}'"));
+    }
+    res
+}
+
 /// Run `work` on the tab's connection, stoppable by cancel and the query
 /// timeout. The toolbar schema is applied first when it changed.
 async fn run_on<T, F>(live: &mut Live, schema: Option<&str>, cancel: &QueryCancel, state: &AppState, work: F) -> Result<T, RunStop>
@@ -354,13 +381,18 @@ pub async fn execute_query(request: SessionRunRequest, state: &AppState) -> Resu
         } else {
             let sql = request.sql.clone();
             let guarded = request.guarded;
+            let allowed_schema = request.allowed_schema.clone();
             run_on(live, t.schema.as_deref(), &cancel, state, move |c| {
-                // An AI app's run the user has not allowed to change data:
-                // it may read the database, and nothing outside it.
-                if guarded {
-                    crate::db::duckdb::guard::check(c, &sql)?;
-                }
-                exec::query_text(c, &sql, Some(limit), 0)
+                run_with_allowed_schema(c, allowed_schema.as_deref(), |c| {
+                    // An AI app's run the user has not allowed to change data:
+                    // it may read the database, and nothing outside it.
+                    if guarded {
+                        crate::db::duckdb::guard::check(c, &sql, allowed_schema.as_deref())?;
+                    } else if let Some(allowed) = allowed_schema.as_deref().filter(|s| !s.trim().is_empty()) {
+                        crate::db::duckdb::guard::check_write_schema(c, &sql, allowed)?;
+                    }
+                    exec::query_text(c, &sql, Some(limit), 0)
+                })
             })
             .await
         }
@@ -417,7 +449,15 @@ pub async fn execute_statement(request: SessionRunRequest, state: &AppState) -> 
     let outcome = {
         let live = guard.as_mut().expect("ensure_live leaves a connection");
         let sql = request.sql.clone();
-        run_on(live, t.schema.as_deref(), &cancel, state, move |c| exec::execute_text(c, &sql)).await
+        let allowed_schema = request.allowed_schema.clone();
+        run_on(live, t.schema.as_deref(), &cancel, state, move |c| {
+            run_with_allowed_schema(c, allowed_schema.as_deref(), |c| {
+                if let Some(allowed) = allowed_schema.as_deref().filter(|s| !s.trim().is_empty()) {
+                    crate::db::duckdb::guard::check_write_schema(c, &sql, allowed)?;
+                }
+                exec::execute_text(c, &sql)
+            })
+        }).await
     };
     drop(registered);
     let report = finish(&mut guard, &session, state).await;
@@ -830,6 +870,46 @@ mod tests {
         req.target.schema = Some("s".into());
         let r = execute_query(req, &state).await.unwrap();
         assert_eq!(r.result.rows, vec![serde_json::json!(["7"])]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn allowed_schema_does_not_leak_main_or_alter_search_path() {
+        let state = state_with_duck("d1");
+        execute_statement(
+            run("tab", "CREATE TABLE main_only(v INT); INSERT INTO main_only VALUES (1); \
+                        CREATE SCHEMA s; CREATE TABLE s.s_only(v INT); INSERT INTO s.s_only VALUES (7)"),
+            &state,
+        )
+        .await
+        .unwrap();
+        let mut scoped = run("tab", "SELECT v FROM s_only");
+        scoped.target.schema = Some("s".into());
+        scoped.guarded = true;
+        scoped.allowed_schema = Some("s".into());
+        let ok = execute_query(scoped, &state).await.unwrap();
+        assert_eq!(ok.result.rows, vec![serde_json::json!(["7"])]);
+
+        // Unqualified table in `main` must NOT resolve when locked to `s` (no `,main` fallback).
+        let mut leak_unqualified = run("tab", "SELECT v FROM main_only");
+        leak_unqualified.target.schema = Some("s".into());
+        leak_unqualified.guarded = true;
+        leak_unqualified.allowed_schema = Some("s".into());
+        let why_unq = execute_query(leak_unqualified, &state).await.unwrap_err();
+        assert!(why_unq.starts_with(crate::db::duckdb::guard::SCHEMA_REFUSAL), "{why_unq}");
+
+        // Qualified `main.main_only` must be refused by guard.
+        let mut leak_qualified = run("tab", "SELECT v FROM main.main_only");
+        leak_qualified.target.schema = Some("s".into());
+        leak_qualified.guarded = true;
+        leak_qualified.allowed_schema = Some("s".into());
+        let why = execute_query(leak_qualified, &state).await.unwrap_err();
+        assert!(why.starts_with(crate::db::duckdb::guard::SCHEMA_REFUSAL), "{why}");
+
+        // User's own un-scoped run still sees `main_only` via `s,main`.
+        let mut user_req = run("tab", "SELECT v FROM main_only");
+        user_req.target.schema = Some("s".into());
+        let user_ok = execute_query(user_req, &state).await.unwrap();
+        assert_eq!(user_ok.result.rows, vec![serde_json::json!(["1"])]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

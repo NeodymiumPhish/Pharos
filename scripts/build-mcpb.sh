@@ -70,14 +70,15 @@ manifest = {
     "name": "pharos",
     "display_name": "Pharos",
     "version": version,
-    "description": "Work with your Pharos query cards: list connections and tabs, add and run cards, and read their rows.",
+    "description": "Work with your shared Pharos query tabs: inspect allowed schemas, add and run query cards, and read their rows.",
     "long_description": (
         "Connects Claude to the Pharos app on this Mac. Everything happens in your Pharos window: "
-        "a card Claude adds appears in the tab, a run shows its progress, and statements that change "
+        "a card Claude adds appears in the shared tab, a run shows its progress, and statements that change "
         "data need your permission and your confirmation.\n\n"
         "Pharos must be installed and running, with Settings ▸ Security & Privacy ▸ Allow AI apps to "
         "use Pharos turned on. The first tool call adds Claude to Pharos's AI apps list; choose Cloud "
-        "for it there. Then share connections with AI apps in File ▸ Manage Connections."
+        "for it there. Then share specific query tabs (and lock them to a database & schema) from the "
+        "AI Apps button in Pharos's query editor toolbar."
     ),
     "author": {"name": "NeodymiumPhish", "url": "https://github.com/NeodymiumPhish"},
     "homepage": "https://github.com/NeodymiumPhish/Pharos",

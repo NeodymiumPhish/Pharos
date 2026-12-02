@@ -65,6 +65,7 @@ class EditorPaneVC: NSViewController {
     /// The `{{name}}`s the tab uses, each with Change To (`EditorPaneVC+Variables`).
     let variablesDropdown = NSPopUpButton(frame: .zero, pullsDown: true)
     private let newCardButton = NSButton()
+    private let mcpAccessButton = NSButton()
     private let collapseAllButton = NSButton()
 
     /// Per-tab failure indicator. Hidden until the pane's active tab has a
@@ -172,6 +173,8 @@ class EditorPaneVC: NSViewController {
                         || a.isExecuting != b.isExecuting
                         || a.connectionId != b.connectionId
                         || a.schemaName != b.schemaName
+                        || a.mcpAllowedAppIds != b.mcpAllowedAppIds
+                        || a.mcpRestrictToSchema != b.mcpRestrictToSchema
                         || a.runningQueries.map(\.cardId) != b.runningQueries.map(\.cardId)
                     {
                         return false
@@ -247,6 +250,21 @@ class EditorPaneVC: NSViewController {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.cardStack.refreshStatus() }
             .store(in: &cancellables)
+        AppStateManager.shared.$settings
+            .map { $0.security.mcpServerEnabled }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateMCPAccessButton() }
+            .store(in: &cancellables)
+        AppStateManager.shared.$settings
+            .map { $0.security.mcpApps }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateMCPAccessButton() }
+            .store(in: &cancellables)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(mcpServerDidChange(_:)),
+            name: MCPServerController.didChange, object: nil)
         // A closed tab takes its cards' drafts with it.
         session.$tabs
             .map { Set($0.map(\.id)) }
@@ -455,11 +473,13 @@ class EditorPaneVC: NSViewController {
               let tab = session.tabs.first(where: { $0.id == newTabId }) else {
             cardStack.show(tabId: nil)
             updateVariablesDropdown()
+            updateMCPAccessButton()
             return
         }
 
         cardStack.show(tabId: newTabId)
         updateVariablesDropdown()
+        updateMCPAccessButton()
 
         // Sync global state to this tab's connection/schema so sidebar updates.
         // Only set when the value actually changes to avoid redundant reloads.
@@ -647,10 +667,22 @@ class EditorPaneVC: NSViewController {
 
         setUpVariablesDropdown()
 
+        // AI Apps (MCP): per-tab, per-client, schema-scoped access popover.
+        mcpAccessButton.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: String(localized: "AI Apps (MCP)"))?.withSymbolConfiguration(fmtConfig)
+        mcpAccessButton.imagePosition = .imageLeading
+        mcpAccessButton.bezelStyle = .recessed
+        mcpAccessButton.isBordered = false
+        mcpAccessButton.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+        mcpAccessButton.target = self
+        mcpAccessButton.action = #selector(mcpAccessTapped(_:))
+        mcpAccessButton.translatesAutoresizingMaskIntoConstraints = false
+        mcpAccessButton.setAccessibilityIdentifier("editor.mcpAccess")
+        updateMCPAccessButton()
+
         // After the tab's context: Format, Save, Variables, New Card,
-        // Format-as-SQL-list.
+        // AI Apps (MCP), Format-as-SQL-list.
         let toolbarStack = NSStackView(
-            views: [formatButton, saveDropdown, variablesDropdown, newCardButton, formatListButton])
+            views: [formatButton, saveDropdown, variablesDropdown, newCardButton, mcpAccessButton, formatListButton])
         toolbarStack.orientation = .horizontal
         toolbarStack.spacing = 4
         toolbarStack.translatesAutoresizingMaskIntoConstraints = false
@@ -707,6 +739,8 @@ class EditorPaneVC: NSViewController {
             variablesDropdown.widthAnchor.constraint(equalToConstant: 32),
             newCardButton.widthAnchor.constraint(equalToConstant: 24),
             newCardButton.heightAnchor.constraint(equalToConstant: 24),
+            mcpAccessButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 24),
+            mcpAccessButton.heightAnchor.constraint(equalToConstant: 24),
 
             tabContextBar.leadingAnchor.constraint(equalTo: editorToolbar.leadingAnchor, constant: 10),
             tabContextBar.centerYAnchor.constraint(equalTo: editorToolbar.centerYAnchor),
@@ -810,6 +844,87 @@ class EditorPaneVC: NSViewController {
         cardStack.addCardBelowFocused()
     }
 
+    @objc private func mcpServerDidChange(_ note: Notification) {
+        updateMCPAccessButton()
+    }
+
+    @objc private func mcpAccessTapped(_ sender: NSButton) {
+        guard let tab = session.tab else { return }
+        let security = stateManager.settings.security
+        let approvedApps = security.mcpApps.filter { $0.trust == .local || $0.trust == .cloud }
+        let connName = tab.connectionId.flatMap { id in stateManager.connections.first { $0.id == id }?.name }
+        let hasMixed = tab.connectionId.map { connId in
+            tab.document.cards.contains { card in
+                if let runConn = card.lastRun?.connectionId { return runConn != connId }
+                return false
+            }
+        } ?? false
+        let connectedIds = Set(MCPServerController.shared.clients.compactMap { $0.app?.id })
+
+        let input = MCPTabAccessPopoverVC.Input(
+            connectionName: connName,
+            schemaName: tab.schemaName,
+            mcpServerEnabled: security.mcpServerEnabled,
+            apps: approvedApps,
+            connectedAppIds: connectedIds,
+            allowedAppIds: tab.mcpAllowedAppIds,
+            restrictToSchema: tab.mcpRestrictToSchema,
+            hasMixedConnectionRuns: hasMixed
+        )
+        let vc = MCPTabAccessPopoverVC(input: input)
+        let popover = NSPopover()
+        let tabId = tab.id
+        vc.onChangeAllowedApps = { [weak self] appIds in
+            self?.session.updateTab(id: tabId) { $0.mcpAllowedAppIds = appIds }
+        }
+        vc.onChangeRestrictToSchema = { [weak self] restrict in
+            self?.session.updateTab(id: tabId) { $0.mcpRestrictToSchema = restrict }
+        }
+        vc.onOpenSettings = { [weak popover] in
+            popover?.close()
+            SettingsWindowController.shared.show(pane: .security)
+        }
+        popover.contentViewController = vc
+        popover.behavior = .transient
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    private func updateMCPAccessButton() {
+        let security = stateManager.settings.security
+        let approved = security.mcpApps.filter { $0.trust == .local || $0.trust == .cloud }
+        let approvedById = Dictionary(uniqueKeysWithValues: approved.map { ($0.id, $0.name) })
+        let tab = activeTab
+        let activeNames: [String]
+        if security.mcpServerEnabled, let tab, tab.connectionId != nil {
+            activeNames = tab.mcpAllowedAppIds.compactMap { approvedById[$0] }
+        } else {
+            activeNames = []
+        }
+
+        if !activeNames.isEmpty {
+            let connName = tab?.connectionId.flatMap { id in stateManager.connections.first { $0.id == id }?.name } ?? ""
+            let schemaDisplay = (tab?.mcpRestrictToSchema == true ? tab?.schemaName : nil) ?? String(localized: "All Schemas")
+            mcpAccessButton.title = " \(activeNames.count)"
+            mcpAccessButton.contentTintColor = .controlAccentColor
+            mcpAccessButton.attributedTitle = NSAttributedString(
+                string: " \(activeNames.count)",
+                attributes: [
+                    .foregroundColor: NSColor.controlAccentColor,
+                    .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold),
+                ]
+            )
+            let appsList = activeNames.joined(separator: ", ")
+            mcpAccessButton.toolTip = String(localized: "AI Apps (MCP): \(appsList) — \(connName) › \(schemaDisplay)")
+            mcpAccessButton.setAccessibilityLabel(String(localized: "AI Apps (MCP), \(activeNames.count) allowed"))
+        } else {
+            mcpAccessButton.title = ""
+            mcpAccessButton.attributedTitle = NSAttributedString(string: "")
+            mcpAccessButton.contentTintColor = .secondaryLabelColor
+            mcpAccessButton.toolTip = String(localized: "AI Apps (MCP): Share this tab with an AI app")
+            mcpAccessButton.setAccessibilityLabel(String(localized: "AI Apps (MCP)"))
+        }
+    }
+
     /// Collapse every card, or expand them all when every card is collapsed.
     @objc private func toggleCollapseAll() {
         let allCollapsed = cardStack.document()?.cards.allSatisfy(\.isCollapsed) ?? false
@@ -846,6 +961,7 @@ class EditorPaneVC: NSViewController {
         if let saveItem = saveDropdown.menu?.item(at: 1) {
             saveItem.isEnabled = canSaveInPlace
         }
+        updateMCPAccessButton()
     }
 
     // MARK: - Describe the Query

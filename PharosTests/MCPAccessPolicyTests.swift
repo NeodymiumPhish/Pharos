@@ -30,39 +30,27 @@ private func document(_ connections: [String?]) -> CardDocument {
 }
 
 private func testTabs() {
-    expect(MCPAccessPolicy.allowsTab(connectionId: "A", document: document(["A", "-"]), workspaceConnectionIds: nil, allowed: shared),
-           "tab: on a shared connection, its runs there → shared")
-    expect(!MCPAccessPolicy.allowsTab(connectionId: "B", document: document(["-"]), workspaceConnectionIds: nil, allowed: shared),
-           "tab: on a connection not shared → not shared")
-    expect(!MCPAccessPolicy.allowsTab(connectionId: nil, document: document(["-"]), workspaceConnectionIds: nil, allowed: shared),
+    let claude = "team:Q6L2SF6YDW:com.anthropic.claudefordesktop"
+    let lmstudio = "team:LMSTUDIO:ai.elementlabs.lmstudio"
+    expect(MCPAccessPolicy.allowsTab(connectionId: "A", allowedAppIds: [claude], appId: claude),
+           "tab: on a connection and explicitly granted to app → shared")
+    expect(!MCPAccessPolicy.allowsTab(connectionId: "A", allowedAppIds: [claude], appId: lmstudio),
+           "tab: granted to Claude only → LM Studio cannot see it")
+    expect(!MCPAccessPolicy.allowsTab(connectionId: "A", allowedAppIds: [], appId: claude),
+           "tab: no grants → not shared")
+    expect(!MCPAccessPolicy.allowsTab(connectionId: nil, allowedAppIds: [claude], appId: claude),
            "tab: with no connection → not shared")
-    expect(!MCPAccessPolicy.allowsTab(connectionId: "A", document: document(["A", "B"]), workspaceConnectionIds: nil, allowed: shared),
-           "tab: moved to a shared connection but holding a run from another → not shared")
-    expect(MCPAccessPolicy.allowsTab(connectionId: "A", document: document([nil]), workspaceConnectionIds: nil, allowed: shared),
-           "tab: a run that does not say where it went goes by the tab's connection")
-    expect(!MCPAccessPolicy.allowsTab(connectionId: "A", document: document([nil]), workspaceConnectionIds: ["A", "B"], allowed: shared),
-           "tab: bound to a workspace that also ran on another connection → not shared")
-    expect(MCPAccessPolicy.allowsTab(connectionId: "A", document: document([nil]), workspaceConnectionIds: ["A"], allowed: shared),
-           "tab: bound to a workspace on the shared connection only → shared")
-    expect(!MCPAccessPolicy.allowsTab(connectionId: "A", document: document(["-"]), workspaceConnectionIds: nil, allowed: []),
-           "tab: nothing shared → nothing is")
-}
+    expect(!MCPAccessPolicy.allowsTab(connectionId: "A", allowedAppIds: [claude], appId: ""),
+           "tab: empty appId → not shared")
 
-private func testSessionsWorkspacesHistory() {
-    expect(MCPAccessPolicy.allowsSession(connectionId: "A", document: document(["A", nil]), allowed: shared),
-           "Session: on a shared connection → shared")
-    expect(!MCPAccessPolicy.allowsSession(connectionId: "B", document: document(["-"]), allowed: shared),
-           "Session: on a connection not shared → not shared")
-    expect(!MCPAccessPolicy.allowsSession(connectionId: nil, document: document(["-"]), allowed: shared),
-           "Session: saved with no connection → not shared")
-    expect(!MCPAccessPolicy.allowsSession(connectionId: "A", document: document(["B"]), allowed: shared),
-           "Session: holding a run from a connection not shared → not shared")
-    expect(MCPAccessPolicy.allowsWorkspace(connectionIds: ["A"], allowed: shared), "workspace: on the shared connection → shared")
-    expect(!MCPAccessPolicy.allowsWorkspace(connectionIds: ["A", "B"], allowed: shared),
-           "workspace: one result on another connection → not shared")
-    expect(!MCPAccessPolicy.allowsWorkspace(connectionIds: [], allowed: shared), "workspace: unknown connections → not shared")
-    expect(MCPAccessPolicy.allowsHistoryEntry(connectionId: "A", allowed: shared)
-           && !MCPAccessPolicy.allowsHistoryEntry(connectionId: "B", allowed: shared), "history: by the entry's connection")
+    expect(MCPAccessPolicy.effectiveAllowedSchema(tabSchema: "analytics", restrictToSchema: true) == "analytics",
+           "schema: locked when restrictToSchema is true and schema is non-empty")
+    expect(MCPAccessPolicy.effectiveAllowedSchema(tabSchema: nil, restrictToSchema: true) == nil,
+           "schema: All Schemas (nil) → nil")
+    expect(MCPAccessPolicy.effectiveAllowedSchema(tabSchema: "  ", restrictToSchema: true) == nil,
+           "schema: blank schema → nil")
+    expect(MCPAccessPolicy.effectiveAllowedSchema(tabSchema: "analytics", restrictToSchema: false) == nil,
+           "schema: restrictToSchema false → nil")
 }
 
 private func testVariables() {
@@ -93,27 +81,21 @@ private func testVariables() {
     expect(MCPAccessPolicy.withheldNames(referenced: ["token", "a", "gone"], usable: ["a"]) == ["gone", "token"],
            "withheld: a token not shared, and one no longer defined, sorted")
     expect(MCPAccessPolicy.withheldNames(referenced: [], usable: []).isEmpty, "withheld: no tokens → nothing")
-    expect(MCPAccessPolicy.allowsHistoryEntry(connectionId: "A", withheld: [], allowed: shared),
-           "history: on a shared connection, no withheld token → shown")
-    expect(!MCPAccessPolicy.allowsHistoryEntry(connectionId: "A", withheld: ["token"], allowed: shared),
-           "history: a run that used a variable the app may not → left out")
-    expect(!MCPAccessPolicy.allowsHistoryEntry(connectionId: "B", withheld: [], allowed: shared),
-           "history: on a hidden connection → left out")
 }
 
-/// `MCPVariableAccess`: the tier, the variable's choice and its links
+/// `MCPVariableAccess`: granted tab connections, the variable's choice and its links
 /// together, and the tokens of a text.
 private func testVariableAccess() {
-    func connection(_ id: String, _ access: MCPScope) -> ConnectionConfig {
-        var c = ConnectionConfig(id: id, name: id, host: "h", port: 5432, database: "d", username: "u")
-        c.mcpAccess = access
-        return c
-    }
-    let connections = [connection("all", .all), connection("local", .local), connection("off", .off)]
-    let cloud = MCPVariableAccess.sharedConnectionIds(isLocal: false, connections: connections)
-    let local = MCPVariableAccess.sharedConnectionIds(isLocal: true, connections: connections)
-    expect(cloud == ["all"], "tier: a Cloud app reaches only the connections for all approved apps", "\(cloud)")
-    expect(local == ["all", "local"], "tier: a Local app reaches those and the local ones", "\(local)")
+    let tabs: [(connectionId: String?, allowedAppIds: [String])] = [
+        ("all", ["cloud-app", "local-app"]),
+        ("local", ["local-app"]),
+        ("off", []),
+        (nil, ["cloud-app"]),
+    ]
+    let cloud = MCPVariableAccess.grantedConnectionIds(appId: "cloud-app", tabs: tabs)
+    let local = MCPVariableAccess.grantedConnectionIds(appId: "local-app", tabs: tabs)
+    expect(cloud == ["all"], "granted connections: Cloud app sees only its granted tabs' connections", "\(cloud)")
+    expect(local == ["all", "local"], "granted connections: Local app sees its granted tabs' connections", "\(local)")
 
     let secret = QueryVariable(name: "token", value: "s3cret", type: .text)
     let forLocal = QueryVariable(name: "region", value: "eu", type: .text, mcpAccess: .local)
@@ -194,32 +176,6 @@ private func testVariableAccess() {
     expect(decoded.map(\.mcpAccess) == [.all, .off, .off], "coding: an unknown or missing choice is Off", "\(decoded.map(\.mcpAccess))")
 }
 
-private func testFilteredPage() {
-    // 0..<23, shared when even.
-    let source = Array(0..<23)
-    var fetches = 0
-    func fetch(_ offset: Int, _ count: Int) -> [Int] {
-        fetches += 1
-        return Array(source.dropFirst(offset).prefix(count))
-    }
-    let first = MCPAccessPolicy.filteredPage(offset: 0, limit: 3, batch: 4, fetch: fetch, keep: { $0 % 2 == 0 })
-    expect(first.items == [0, 2, 4] && first.next == 6, "page: the first page, and the source row to go on from",
-           "\(first)")
-    let second = MCPAccessPolicy.filteredPage(offset: first.next!, limit: 3, batch: 4, fetch: fetch, keep: { $0 % 2 == 0 })
-    expect(second.items == [6, 8, 10] && second.next == 12, "page: going on repeats and skips nothing", "\(second)")
-    let last = MCPAccessPolicy.filteredPage(offset: 18, limit: 10, batch: 4, fetch: fetch, keep: { $0 % 2 == 0 })
-    expect(last.items == [18, 20, 22] && last.next == nil, "page: the last page has no next", "\(last)")
-    let exact = MCPAccessPolicy.filteredPage(offset: 16, limit: 4, batch: 4, fetch: fetch, keep: { $0 % 2 == 0 })
-    expect(exact.items == [16, 18, 20, 22] && exact.next == nil, "page: a page that ends the source exactly has no next",
-           "\(exact)")
-    let none = MCPAccessPolicy.filteredPage(offset: 0, limit: 5, batch: 4, fetch: fetch, keep: { _ in false })
-    expect(none.items.isEmpty && none.next == nil, "page: nothing shared → empty, and no next")
-    fetches = 0
-    let capped = MCPAccessPolicy.filteredPage(offset: 0, limit: 5, batch: 4, scanLimit: 8, fetch: fetch, keep: { _ in false })
-    expect(capped.items.isEmpty && capped.next == 8 && fetches == 2, "page: a scan stops at its limit and says where it stopped",
-           "\(capped), \(fetches) fetches")
-}
-
 // MARK: - Which app launched the bridge
 
 private typealias Facts = MCPAppIdentifier.ProcessFacts
@@ -264,9 +220,7 @@ private func testIdentify() {
 func runTests() {
     testIdentify()
     testTabs()
-    testSessionsWorkspacesHistory()
     testVariables()
     testVariableAccess()
-    testFilteredPage()
     if failures == 0 { print("\nAll MCP access policy tests passed.") } else { print("\n\(failures) failure(s)."); exit(1) }
 }

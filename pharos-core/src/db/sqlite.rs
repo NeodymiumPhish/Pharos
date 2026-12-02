@@ -935,6 +935,8 @@ pub fn create_schema(conn: &Connection) -> SqliteResult<()> {
         ("session_tabs", "cards_json", "TEXT"),
         ("session_tabs", "source_path", "TEXT"),
         ("session_tabs", "saved_query_id", "TEXT"),
+        ("session_tabs", "mcp_allowed_apps_json", "TEXT"),
+        ("session_tabs", "mcp_restrict_to_schema", "INTEGER NOT NULL DEFAULT 1"),
         ("workspaces", "cards_json", "TEXT"),
         ("saved_queries", "cards_json", "TEXT"),
         ("query_history", "card_id", "TEXT"),
@@ -2158,8 +2160,9 @@ pub fn save_session(conn: &mut Connection, session: &Session) -> SqliteResult<()
                 INSERT INTO session_tabs
                     (tab_index, window_id, window_index, frame, workspace_id, name,
                      name_is_custom, connection_id, schema_name, sql, cursor_position,
-                     variables_json, is_active, cards_json, source_path, saved_query_id)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                     variables_json, is_active, cards_json, source_path, saved_query_id,
+                     mcp_allowed_apps_json, mcp_restrict_to_schema)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 "#,
                 rusqlite::params![
                     tab.tab_index,
@@ -2178,6 +2181,8 @@ pub fn save_session(conn: &mut Connection, session: &Session) -> SqliteResult<()
                     tab.cards_json,
                     tab.source_path,
                     tab.saved_query_id,
+                    tab.mcp_allowed_apps_json,
+                    tab.mcp_restrict_to_schema as i64,
                 ],
             )?;
         }
@@ -2589,12 +2594,14 @@ pub fn load_session(conn: &Connection) -> SqliteResult<Session> {
     let mut stmt = conn.prepare(
         "SELECT tab_index, window_id, window_index, frame, workspace_id, name,
                 name_is_custom, connection_id, schema_name, sql, cursor_position,
-                variables_json, is_active, cards_json, source_path, saved_query_id
+                variables_json, is_active, cards_json, source_path, saved_query_id,
+                mcp_allowed_apps_json, mcp_restrict_to_schema
          FROM session_tabs ORDER BY window_index, window_id, tab_index",
     )?;
     let rows = stmt.query_map([], |row| {
         let name_is_custom: i64 = row.get(6)?;
         let is_active: i64 = row.get(12)?;
+        let mcp_restrict_to_schema: i64 = row.get(17)?;
         Ok((
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
@@ -2613,6 +2620,8 @@ pub fn load_session(conn: &Connection) -> SqliteResult<Session> {
                 cards_json: row.get(13)?,
                 source_path: row.get(14)?,
                 saved_query_id: row.get(15)?,
+                mcp_allowed_apps_json: row.get(16)?,
+                mcp_restrict_to_schema: mcp_restrict_to_schema != 0,
             },
         ))
     })?;
@@ -4610,6 +4619,8 @@ mod workspace_roundtrip_tests {
                 connection_id: None, schema_name: None, sql: "SELECT 1;".to_string(), cursor_position: 0,
                 variables_json: None, is_active: true, cards_json: Some("S".to_string()),
                 source_path: Some("/tmp/a.sql".to_string()), saved_query_id: Some("q1".to_string()),
+                mcp_allowed_apps_json: Some(r#"["team:T:app.claude"]"#.to_string()),
+                mcp_restrict_to_schema: false,
             }],
         }] };
         save_session(&mut conn, &session).expect("save session");
@@ -5589,6 +5600,7 @@ mod session_roundtrip_tests {
 
     fn tab(index: i64, workspace_id: Option<&str>, name: &str, active: bool) -> SessionTab {
         SessionTab { cards_json: Default::default(), saved_query_id: Default::default(), source_path: Default::default(),
+            mcp_allowed_apps_json: Default::default(), mcp_restrict_to_schema: true,
             tab_index: index,
             workspace_id: workspace_id.map(|s| s.to_string()),
             name: name.to_string(),

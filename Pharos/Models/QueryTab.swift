@@ -80,24 +80,35 @@ struct QueryTab: Identifiable {
     /// the first query executes (or until reopened from history). When set,
     /// executed results associate to this workspace and appear as one history item.
     var workspaceId: String?
+    /// `MCPAppRecord.id`s explicitly granted MCP access to this tab (sorted,
+    /// unique). Empty by default: no MCP client can see or touch this tab
+    /// unless the user selects it in the query editor bar.
+    var mcpAllowedAppIds: [String] = []
+    /// When true and `schemaName` is non-nil, MCP queries on this tab are
+    /// forcibly restricted to `schemaName`.
+    var mcpRestrictToSchema: Bool = true
 
     init(id: String = UUID().uuidString, name: String = "New Tab 1", connectionId: String? = nil,
-         schemaName: String? = nil, document: CardDocument = CardDocument()) {
+         schemaName: String? = nil, document: CardDocument = CardDocument(),
+         mcpAllowedAppIds: [String] = [], mcpRestrictToSchema: Bool = true) {
         self.id = id
         self.name = name
         self.connectionId = connectionId
         self.schemaName = schemaName
         self.document = document
+        self.mcpAllowedAppIds = mcpAllowedAppIds
+        self.mcpRestrictToSchema = mcpRestrictToSchema
     }
 }
 
 extension QueryTab {
     /// An untouched blank tab: no SQL, no file, no saved query or workspace,
-    /// nothing running, nothing unsaved, no name the user gave it. An item the
-    /// user opens replaces it instead of opening beside it, the way a browser
-    /// fills an empty tab.
+    /// nothing running, nothing unsaved, no name the user gave it, no MCP grant.
+    /// An item the user opens replaces it instead of opening beside it, the way
+    /// a browser fills an empty tab.
     var isPristine: Bool {
         !isDirty && !nameIsCustom && runningQueries.isEmpty && sourceURL == nil && savedQueryId == nil && workspaceId == nil
+            && mcpAllowedAppIds.isEmpty
             && document.cards.allSatisfy { $0.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.lastRun == nil }
     }
 }

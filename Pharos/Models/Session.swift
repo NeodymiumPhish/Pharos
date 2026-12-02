@@ -35,6 +35,52 @@ struct SessionTab: Codable, Equatable {
     var sourcePath: String? = nil
     /// The saved query the tab was opened from.
     var savedQueryId: String? = nil
+    /// JSON-encoded `[String]` of `MCPAppRecord.id`s granted access to this
+    /// tab, nil when empty.
+    var mcpAllowedAppsJson: String? = nil
+    /// Whether MCP access on this tab is locked to `schemaName`.
+    var mcpRestrictToSchema: Bool = true
+
+    init(tabIndex: Int, workspaceId: String?, name: String, nameIsCustom: Bool,
+         connectionId: String?, schemaName: String?, sql: String, cursorPosition: Int,
+         variablesJson: String?, isActive: Bool,
+         cardsJson: String? = nil, sourcePath: String? = nil, savedQueryId: String? = nil,
+         mcpAllowedAppsJson: String? = nil, mcpRestrictToSchema: Bool = true) {
+        self.tabIndex = tabIndex
+        self.workspaceId = workspaceId
+        self.name = name
+        self.nameIsCustom = nameIsCustom
+        self.connectionId = connectionId
+        self.schemaName = schemaName
+        self.sql = sql
+        self.cursorPosition = cursorPosition
+        self.variablesJson = variablesJson
+        self.isActive = isActive
+        self.cardsJson = cardsJson
+        self.sourcePath = sourcePath
+        self.savedQueryId = savedQueryId
+        self.mcpAllowedAppsJson = mcpAllowedAppsJson
+        self.mcpRestrictToSchema = mcpRestrictToSchema
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tabIndex = try c.decode(Int.self, forKey: .tabIndex)
+        workspaceId = try c.decodeIfPresent(String.self, forKey: .workspaceId)
+        name = try c.decode(String.self, forKey: .name)
+        nameIsCustom = try c.decode(Bool.self, forKey: .nameIsCustom)
+        connectionId = try c.decodeIfPresent(String.self, forKey: .connectionId)
+        schemaName = try c.decodeIfPresent(String.self, forKey: .schemaName)
+        sql = try c.decode(String.self, forKey: .sql)
+        cursorPosition = try c.decode(Int.self, forKey: .cursorPosition)
+        variablesJson = try c.decodeIfPresent(String.self, forKey: .variablesJson)
+        isActive = try c.decode(Bool.self, forKey: .isActive)
+        cardsJson = try c.decodeIfPresent(String.self, forKey: .cardsJson)
+        sourcePath = try c.decodeIfPresent(String.self, forKey: .sourcePath)
+        savedQueryId = try c.decodeIfPresent(String.self, forKey: .savedQueryId)
+        mcpAllowedAppsJson = try c.decodeIfPresent(String.self, forKey: .mcpAllowedAppsJson)
+        mcpRestrictToSchema = try c.decodeIfPresent(Bool.self, forKey: .mcpRestrictToSchema) ?? true
+    }
 }
 
 /// One main window as it was left at the end of the last run: where it was on

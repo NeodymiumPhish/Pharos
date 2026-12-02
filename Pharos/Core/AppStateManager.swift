@@ -374,14 +374,23 @@ final class AppStateManager: ObservableObject {
     func useConnection(_ connectionId: String, forTabId tabId: String, in session: WindowSession) {
         guard let tab = session.tabs.first(where: { $0.id == tabId }) else { return }
         let connectionChanged = tab.connectionId != connectionId
+        let revokedMCP = connectionChanged && !tab.mcpAllowedAppIds.isEmpty
         let newSchema = connections.first(where: { $0.id == connectionId })?.effectiveDefaultSchema ?? "public"
         session.updateTab(id: tabId) {
             $0.connectionId = connectionId
-            if connectionChanged { $0.schemaName = newSchema }
+            if connectionChanged {
+                $0.schemaName = newSchema
+                $0.mcpAllowedAppIds = []
+            }
         }
         if tabId == session.activeTabId {
             session.activeConnectionId = connectionId
             if connectionChanged { session.activeSchema = newSchema }
+        }
+        if revokedMCP {
+            (NSApp.delegate as? AppDelegate)?.contentController(for: session)?
+                .showAgentNotice(String(localized: "AI app access was turned off for this tab because its connection changed."),
+                                 duration: 4.0)
         }
         if connectionChanged {
             noteRecentDuckDBFile(connectionId)
@@ -908,7 +917,9 @@ final class AppStateManager: ObservableObject {
                     isActive: session === group.selected,
                     cardsJson: stored.json,
                     sourcePath: tab.sourceURL?.path,
-                    savedQueryId: tab.savedQueryId
+                    savedQueryId: tab.savedQueryId,
+                    mcpAllowedAppsJson: Self.encodeMCPAllowedApps(tab.mcpAllowedAppIds),
+                    mcpRestrictToSchema: tab.mcpRestrictToSchema
                 )
             }
             return SessionWindow(
@@ -1094,6 +1105,8 @@ final class AppStateManager: ObservableObject {
                 $0.schemaName = saved.schemaName
                 $0.sourceURL = saved.sourcePath.map { URL(fileURLWithPath: $0) }
                 $0.savedQueryId = saved.savedQueryId
+                $0.mcpAllowedAppIds = Self.decodeMCPAllowedApps(saved.mcpAllowedAppsJson)
+                $0.mcpRestrictToSchema = saved.mcpRestrictToSchema
             }
             return tab.id
         }
@@ -1108,7 +1121,9 @@ final class AppStateManager: ObservableObject {
         // `reopenRestoredDuckDBFiles` opens the DuckDB files the tabs use; a
         // server connection is never opened by a restore.
         var tab = QueryTab(name: saved.name, connectionId: saved.connectionId, schemaName: saved.schemaName,
-                           document: CardPersistence.decode(json: saved.cardsJson, text: saved.sql))
+                           document: CardPersistence.decode(json: saved.cardsJson, text: saved.sql),
+                           mcpAllowedAppIds: Self.decodeMCPAllowedApps(saved.mcpAllowedAppsJson),
+                           mcpRestrictToSchema: saved.mcpRestrictToSchema)
         // A row written before automatic names recorded "Query N" and the
         // model's suggestions as not custom, so those tabs take an automatic
         // name now and a name the user typed stays.
@@ -1116,6 +1131,17 @@ final class AppStateManager: ObservableObject {
         tab.sourceURL = saved.sourcePath.map { URL(fileURLWithPath: $0) }
         tab.savedQueryId = saved.savedQueryId
         return tab
+    }
+
+    private static func encodeMCPAllowedApps(_ appIds: [String]) -> String? {
+        guard !appIds.isEmpty, let data = try? JSONEncoder().encode(appIds) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func decodeMCPAllowedApps(_ json: String?) -> [String] {
+        guard let json, let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Array(Set(decoded)).sorted()
     }
 
     // MARK: - Helpers

@@ -151,8 +151,8 @@ private func testEncodesTheKeysTheCoreReads() {
     // throwing. They are asserted on the tab that HAS them.
     expect(Set(tabs[0].keys),
            ["tabIndex", "workspaceId", "name", "nameIsCustom", "connectionId",
-            "schemaName", "sql", "cursorPosition", "variablesJson", "isActive"],
-           "a tab's keys are the Rust mirror's ten")
+            "schemaName", "sql", "cursorPosition", "variablesJson", "isActive", "mcpRestrictToSchema"],
+           "a tab's keys are the Rust mirror's eleven")
 }
 
 private func testRoundTrip() {
@@ -164,6 +164,17 @@ private func testRoundTrip() {
         return
     }
     expect(back, original, "encode then decode gives the same session")
+
+    var withMCP = expectedSession()
+    withMCP.windows[0].tabs[0].mcpAllowedAppsJson = #"["team:T:app.claude"]"#
+    withMCP.windows[0].tabs[0].mcpRestrictToSchema = false
+    if let mcpData = try? JSONEncoder().encode(withMCP),
+       let mcpBack = try? JSONDecoder().decode(Session.self, from: mcpData) {
+        expect(mcpBack, withMCP, "mcpAllowedAppsJson and mcpRestrictToSchema round-trip")
+    } else {
+        failures += 1
+        print("FAIL MCP fields round-trip")
+    }
 }
 
 private func testEmptySession() {

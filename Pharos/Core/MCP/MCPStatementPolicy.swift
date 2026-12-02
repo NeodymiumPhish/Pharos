@@ -26,6 +26,11 @@ enum MCPStatementPolicy {
     /// (`GUARD_REFUSAL` in tab_session.rs, `REFUSAL` in duckdb/guard.rs).
     static let guardRefusal = "Pharos runs a statement for an AI app without asking the user only when it reads the database and nothing else."
 
+    /// The first sentence of every schema-restriction refusal (matched by
+    /// `ContentViewController` so schema violations are never retried behind a
+    /// confirmation sheet).
+    static let schemaRefusal = "Pharos restricts this tab to a single schema."
+
     /// What the confirmation says of a statement the core refused: the text
     /// held nothing this file knows, so there is no word to name.
     static let unnamedReason = "more than a read of the database"
@@ -233,5 +238,250 @@ enum MCPStatementPolicy {
 
     private static func isSpace(_ ch: unichar) -> Bool {
         ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x0C || ch == 0x0B
+    }
+
+    // MARK: - Schema restriction
+
+    /// Catalog-wide DuckDB functions that expose objects outside the allowed schema.
+    private static let duckDBCatalogFunctions: Set<String> = [
+        "duckdb_tables", "duckdb_views", "duckdb_schemas", "duckdb_columns",
+        "duckdb_databases", "duckdb_constraints", "duckdb_indexes", "duckdb_sequences",
+        "duckdb_types", "duckdb_functions", "pragma_database_list", "pragma_show_tables",
+        "show_tables", "show_tables_expanded",
+    ]
+
+    /// Functions whose `FROM` keyword introduces an argument, not a table list.
+    private static let fromArgumentFunctions: Set<String> = [
+        "EXTRACT", "SUBSTRING", "TRIM", "OVERLAY", "POSITION", "BTRIM", "LTRIM", "RTRIM",
+    ]
+
+    private static let fromListTerminators: Set<String> = [
+        "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "INTERSECT",
+        "EXCEPT", "WINDOW", "FETCH", "FOR", "SET", "VALUES", "SELECT", "RETURNING",
+        "ON", "USING", "QUALIFY", "CONNECT", "START",
+    ]
+
+    private static let tableKeywords: Set<String> = [
+        "JOIN", "INTO", "UPDATE", "TABLE", "TRUNCATE", "DESCRIBE", "DESC",
+        "SUMMARIZE", "COPY", "REFERENCES", "VIEW", "SEQUENCE", "INDEX", "TRIGGER",
+    ]
+
+    /// Checks whether `sql` attempts to access another schema, catalog,
+    /// `search_path`, or system catalog when the tab is locked to `allowedSchema`.
+    /// Returns nil when permitted, or a user/agent-facing refusal starting with
+    /// `schemaRefusal`.
+    static func schemaViolation(in sql: String, allowedSchema: String, duckDB: Bool) -> String? {
+        let (allowedCatalog, allowedSchemaName): (String?, String) = {
+            if duckDB, let dot = allowedSchema.firstIndex(of: ".") {
+                let cat = String(allowedSchema[..<dot])
+                let sch = String(allowedSchema[allowedSchema.index(after: dot)...])
+                return (cat.isEmpty ? nil : cat, sch)
+            }
+            return (nil, allowedSchema)
+        }()
+
+        func matches(_ token: Token, expected: String) -> Bool {
+            switch token {
+            case let .word(w):
+                return w.caseInsensitiveCompare(expected) == .orderedSame
+            case let .quoted(q):
+                return duckDB ? q.caseInsensitiveCompare(expected) == .orderedSame : q == expected
+            case .punctuation, .string:
+                return false
+            }
+        }
+
+        func rawName(_ token: Token) -> String? {
+            switch token {
+            case let .word(w): return w.lowercased()
+            case let .quoted(q): return q
+            case .punctuation, .string: return nil
+            }
+        }
+
+        func refusal(_ why: String) -> String {
+            "\(schemaRefusal) \(why) This tab is locked to schema “\(allowedSchema)”."
+        }
+
+        func checkQualifierChain(_ chain: [Token]) -> String? {
+            if chain.count == 2 {
+                let schToken = chain[0]
+                if !matches(schToken, expected: allowedSchemaName) {
+                    let sch = rawName(schToken) ?? "unknown"
+                    if sch.caseInsensitiveCompare("pg_catalog") == .orderedSame
+                        || sch.caseInsensitiveCompare("information_schema") == .orderedSame {
+                        return refusal("Direct queries against “\(sch)” are blocked; use list_tables and describe_table instead.")
+                    }
+                    return refusal("Cannot access schema “\(sch)”.")
+                }
+            } else if chain.count >= 3 {
+                let catToken = chain[0]
+                let schToken = chain[1]
+                if let allowedCatalog {
+                    if !matches(catToken, expected: allowedCatalog) || !matches(schToken, expected: allowedSchemaName) {
+                        return refusal("Cannot access “\(rawName(catToken) ?? "").\(rawName(schToken) ?? "")”.")
+                    }
+                } else {
+                    return refusal("Cross-database references (“\(rawName(catToken) ?? "")”) are not allowed.")
+                }
+            }
+            return nil
+        }
+
+        let statements = tokens(of: sql).split(separator: .punctuation(0x3B), omittingEmptySubsequences: true)
+        for statementSlice in statements {
+            let toks = Array(statementSlice)
+            guard !toks.isEmpty else { continue }
+
+            // Block SET/RESET search_path or schema, USE, ATTACH/DETACH, and schema DDL.
+            if case let .word(head) = toks[0] {
+                if head == "USE" {
+                    return refusal("USE statements cannot change the active schema.")
+                }
+                if head == "SET" || head == "RESET" {
+                    let touchesPath = toks.contains {
+                        if case let .word(w) = $0 { return w == "SEARCH_PATH" || w == "SCHEMA" }
+                        if case let .quoted(q) = $0 { return q.caseInsensitiveCompare("search_path") == .orderedSame }
+                        return false
+                    }
+                    if touchesPath {
+                        return refusal("Changing search_path or schema is not allowed.")
+                    }
+                }
+                if ["CREATE", "ALTER", "DROP"].contains(head), toks.count > 1,
+                   case let .word(obj) = toks[1], obj == "SCHEMA" || obj == "DATABASE" {
+                    return refusal("Schema and database DDL statements are not allowed.")
+                }
+                if head == "SHOW", toks.count >= 2, case let .word(second) = toks[1] {
+                    if second == "DATABASES" || (second == "ALL" && toks.count >= 3 && toks[2] == .word("TABLES")) {
+                        return refusal("Catalog-wide SHOW statements are blocked; use list_tables instead.")
+                    }
+                }
+            }
+
+            // Track paren depth + whether the current paren belongs to EXTRACT/TRIM/SUBSTRING.
+            var parenStack: [Bool] = [] // true if inside a fromArgumentFunction call
+            var expectTable = false
+            var inFromList = false
+            var i = 0
+
+            while i < toks.count {
+                let tok = toks[i]
+                let next = i + 1 < toks.count ? toks[i + 1] : nil
+
+                // Check schema-qualified function calls anywhere: a.b( or a.b.c(
+                if (rawName(tok) != nil), next == .punctuation(0x2E) {
+                    var chain = [tok]
+                    var j = i + 1
+                    while j + 1 < toks.count, toks[j] == .punctuation(0x2E), rawName(toks[j + 1]) != nil {
+                        chain.append(toks[j + 1])
+                        j += 2
+                    }
+                    let afterChain = j < toks.count ? toks[j] : nil
+                    if chain.count >= 2 && afterChain == .punctuation(0x28) {
+                        if let msg = checkQualifierChain(chain) { return msg }
+                    }
+                }
+
+                // Block set_config() and DuckDB catalog functions anywhere.
+                if case let .word(w) = tok, next == .punctuation(0x28) {
+                    let lower = w.lowercased()
+                    if lower == "set_config" {
+                        return refusal("set_config() is not allowed when restricted to a schema.")
+                    }
+                    if duckDB && duckDBCatalogFunctions.contains(lower) {
+                        return refusal("Catalog function \(lower)() is blocked; use list_tables and describe_table instead.")
+                    }
+                }
+                if case let .quoted(q) = tok, next == .punctuation(0x28) {
+                    let lower = q.lowercased()
+                    if lower == "set_config" {
+                        return refusal("set_config() is not allowed when restricted to a schema.")
+                    }
+                    if duckDB && duckDBCatalogFunctions.contains(lower) {
+                        return refusal("Catalog function \(lower)() is blocked; use list_tables and describe_table instead.")
+                    }
+                }
+
+                switch tok {
+                case .punctuation(0x28): // '('
+                    let prevIsFromArg = i > 0 && {
+                        if case let .word(pw) = toks[i - 1] { return fromArgumentFunctions.contains(pw) }
+                        return false
+                    }()
+                    parenStack.append(prevIsFromArg)
+                    expectTable = false
+                    inFromList = false
+
+                case .punctuation(0x29): // ')'
+                    _ = parenStack.popLast()
+                    expectTable = false
+                    inFromList = false
+
+                case .punctuation(0x2C): // ','
+                    if inFromList { expectTable = true }
+
+                case let .word(w):
+                    if w == "FROM" {
+                        let insideFromArgFn = parenStack.last == true
+                        if !insideFromArgFn {
+                            expectTable = true
+                            inFromList = true
+                        }
+                    } else if tableKeywords.contains(w) {
+                        expectTable = true
+                        if w == "JOIN" { inFromList = true }
+                    } else if w == "DELETE" {
+                        // DELETE tbl or DELETE FROM tbl
+                        if next != .word("FROM") {
+                            expectTable = true
+                        }
+                    } else if expectTable && ["ONLY", "LATERAL", "IF", "NOT", "EXISTS", "CONCURRENTLY"].contains(w) {
+                        // Keep expectTable true across table-clause modifiers
+                    } else if inFromList && fromListTerminators.contains(w) {
+                        expectTable = false
+                        inFromList = false
+                    } else if expectTable {
+                        // Read identifier chain starting at `i`
+                        var chain = [tok]
+                        var j = i + 1
+                        while j + 1 < toks.count, toks[j] == .punctuation(0x2E), rawName(toks[j + 1]) != nil {
+                            chain.append(toks[j + 1])
+                            j += 2
+                        }
+                        if chain.count >= 2 {
+                            if let msg = checkQualifierChain(chain) { return msg }
+                        }
+                        expectTable = false
+                        i = j
+                        continue
+                    }
+
+                case .quoted:
+                    if expectTable {
+                        var chain = [tok]
+                        var j = i + 1
+                        while j + 1 < toks.count, toks[j] == .punctuation(0x2E), rawName(toks[j + 1]) != nil {
+                            chain.append(toks[j + 1])
+                            j += 2
+                        }
+                        if chain.count >= 2 {
+                            if let msg = checkQualifierChain(chain) { return msg }
+                        }
+                        expectTable = false
+                        i = j
+                        continue
+                    }
+
+                case .string, .punctuation:
+                    if expectTable && tok != .punctuation(0x2E) {
+                        expectTable = false
+                    }
+                }
+
+                i += 1
+            }
+        }
+        return nil
     }
 }

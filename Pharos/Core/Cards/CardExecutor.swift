@@ -27,11 +27,13 @@ enum CardExecutor {
     /// `guarded`: an AI app's run the user has not allowed to change data
     /// (`MCPStatementPolicy`). The core holds it to a read on whichever
     /// route it takes, the tab's own connection or the pool.
-    static func query(target: TabSessionTarget, sql: String, limit: Int32, guarded: Bool = false) async throws -> QueryOutcome {
+    static func query(target: TabSessionTarget, sql: String, limit: Int32, guarded: Bool = false,
+                      allowedSchema: String? = nil) async throws -> QueryOutcome {
         let monitor = TabSessionMonitor.shared
         if monitor.canUseSession(connectionId: target.connectionId) {
             do {
-                let r = try await PharosCore.sessionExecuteQuery(target, sql: sql, limit: limit, guarded: guarded)
+                let r = try await PharosCore.sessionExecuteQuery(target, sql: sql, limit: limit,
+                                                                 guarded: guarded, allowedSchema: allowedSchema)
                 monitor.record(r.session)
                 return QueryOutcome(result: r.payload, route: .session)
             } catch {
@@ -41,21 +43,21 @@ enum CardExecutor {
                 }
                 let result = try await PharosCore.executeQuery(
                     connectionId: target.connectionId, sql: sql, queryId: target.queryId, limit: limit, schema: target.schema,
-                    guarded: guarded)
+                    guarded: guarded, allowedSchema: allowedSchema)
                 return QueryOutcome(result: result, route: .pool(reason: reason))
             }
         }
         let result = try await PharosCore.executeQuery(
             connectionId: target.connectionId, sql: sql, queryId: target.queryId, limit: limit, schema: target.schema,
-            guarded: guarded)
+            guarded: guarded, allowedSchema: allowedSchema)
         return QueryOutcome(result: result, route: .pool(reason: nil))
     }
 
-    static func statement(target: TabSessionTarget, sql: String) async throws -> StatementOutcome {
+    static func statement(target: TabSessionTarget, sql: String, allowedSchema: String? = nil) async throws -> StatementOutcome {
         let monitor = TabSessionMonitor.shared
         if monitor.canUseSession(connectionId: target.connectionId) {
             do {
-                let r = try await PharosCore.sessionExecuteStatement(target, sql: sql)
+                let r = try await PharosCore.sessionExecuteStatement(target, sql: sql, allowedSchema: allowedSchema)
                 monitor.record(r.session)
                 return StatementOutcome(result: r.payload, route: .session)
             } catch {
@@ -64,12 +66,14 @@ enum CardExecutor {
                     throw error
                 }
                 let result = try await PharosCore.executeStatement(
-                    connectionId: target.connectionId, sql: sql, queryId: target.queryId, schema: target.schema)
+                    connectionId: target.connectionId, sql: sql, queryId: target.queryId, schema: target.schema,
+                    allowedSchema: allowedSchema)
                 return StatementOutcome(result: result, route: .pool(reason: reason))
             }
         }
         let result = try await PharosCore.executeStatement(
-            connectionId: target.connectionId, sql: sql, queryId: target.queryId, schema: target.schema)
+            connectionId: target.connectionId, sql: sql, queryId: target.queryId, schema: target.schema,
+            allowedSchema: allowedSchema)
         return StatementOutcome(result: result, route: .pool(reason: nil))
     }
 

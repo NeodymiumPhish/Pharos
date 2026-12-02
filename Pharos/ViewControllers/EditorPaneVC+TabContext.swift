@@ -190,8 +190,17 @@ extension EditorPaneVC {
     /// Database Navigator reads `activeSchema`).
     private func setTabSchema(_ schemaName: String?) {
         guard let tab = session.tab else { return }
-        session.updateTab(id: tab.id) { $0.schemaName = schemaName }
+        let revokedMCP = tab.schemaName != schemaName && !tab.mcpAllowedAppIds.isEmpty
+        session.updateTab(id: tab.id) {
+            $0.schemaName = schemaName
+            if revokedMCP { $0.mcpAllowedAppIds = [] }
+        }
         session.activeSchema = schemaName
+        if revokedMCP {
+            Toast.show(in: view,
+                       message: String(localized: "AI app access was turned off for this tab because its schema changed."),
+                       style: .info, duration: 4.0)
+        }
     }
 
     private func presentSchemaPopover(from button: SchemaPopUpButton) {

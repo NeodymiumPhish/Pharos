@@ -4,25 +4,21 @@ import Foundation
 /// What each MCP tool does, on the main actor, through the same paths the
 /// editor uses: a card a client creates goes into the tab's document and the
 /// card stack shows it; a run goes through `ContentViewController.runCard`,
-/// so the run queue, the variable substitution and the destructive-SQL
-/// confirmation apply exactly as for ⌘↩. The schemas are `MCPToolCatalog`.
+/// so the run queue, the variable substitution, the schema restriction, and
+/// the destructive-SQL confirmation apply exactly as for ⌘↩.
+/// The schemas are `MCPToolCatalog`.
 @MainActor
 enum MCPToolHandlers {
 
     static func call(_ name: String, _ args: MCPArguments, client: MCPClientInfo) async throws -> JSONValue {
         switch name {
-        case "list_connections": return listConnections()
-        case "connect": return try await connect(args)
         case "list_tabs": return listTabs()
-        case "list_saved_sessions": return try listSavedSessions(args)
-        case "list_workspaces": return try listWorkspaces(args)
-        case "search_history": return try searchHistory(args)
+        case "list_tables": return try await listTables(args)
+        case "describe_table": return try await describeTable(args)
         case "list_variables": return try listVariables(args)
         case "create_variable": return try await createVariable(args, client: client)
         case "update_variable": return try await updateVariable(args, client: client)
         case "delete_variable": return try await deleteVariable(args, client: client)
-        case "open_session": return try await openSession(args)
-        case "create_tab": return try createTab(args, client: client)
         case "list_cards": return try listCards(args)
         case "get_card": return try getCard(args)
         case "create_card": return try createCard(args, client: client)
@@ -48,24 +44,27 @@ enum MCPToolHandlers {
 
     /// Whether this call comes from an app the user marked Local.
     private static var isLocal: Bool { MCPCallContext.isLocal }
+    /// The verified code-signature identity of this call's app.
+    private static var appId: String { MCPCallContext.appId }
 
-    /// Whether the user shares `config` with this call's app.
-    private static func shares(_ config: ConnectionConfig) -> Bool {
-        config.mcpAccess.allows(isLocal: isLocal)
-    }
-
-    /// The connections the user shares with this call's app
-    /// (`ConnectionConfig.mcpAccess`).
-    private static var allowed: Set<String> {
-        Set(state.connections.filter(shares).map(\.id))
+    /// Connections across all open tabs explicitly granted to this app.
+    private static var grantedConnections: Set<String> {
+        MCPVariableAccess.grantedConnectionIds(
+            appId: appId,
+            tabs: state.sessions.flatMap(\.tabs).map { ($0.connectionId, $0.mcpAllowedAppIds) }
+        )
     }
 
     /// The variables this call's app may have a card on `connectionId` filled
     /// in with (`MCPVariableAccess`): those the user shares with it, among
     /// the ones a tab on that connection can use.
     private static func usableVariables(for connectionId: String?) -> [QueryVariable] {
-        MCPVariableAccess.usable(QueryVariableStore.shared.available(for: connectionId),
-                                 isLocal: isLocal, allowed: allowed)
+        guard let connectionId else { return [] }
+        return MCPVariableAccess.usable(
+            QueryVariableStore.shared.available(for: connectionId),
+            isLocal: isLocal,
+            allowed: [connectionId]
+        )
     }
 
     /// The `{{name}}` tokens in `texts` this call's app may not have filled
@@ -102,24 +101,16 @@ enum MCPToolHandlers {
         "\(what) used \(MCPVariableAccess.tokenList(names)), which the user has not shared with this app, or which was deleted, renamed or defined again since, so Pharos does not show it. The user can share a variable in Pharos's Variable Manager (AI apps); a variable defined after a run does not show that run."
     }
 
-    /// The workspace connections of a tab bound to a workspace, nil for one
-    /// that is not. Read per call: a run adds to them.
-    private static func workspaceConnections(_ workspaceId: String?) -> [String]? {
-        guard let workspaceId, let detail = (try? PharosCore.loadWorkspace(id: workspaceId)) ?? nil else { return nil }
-        return detail.connectionIds ?? [detail.connectionId]
+    private static func isShared(_ tab: QueryTab) -> Bool {
+        MCPAccessPolicy.allowsTab(connectionId: tab.connectionId, allowedAppIds: tab.mcpAllowedAppIds, appId: appId)
     }
 
-    private static func isShared(_ tab: QueryTab, allowed: Set<String>) -> Bool {
-        MCPAccessPolicy.allowsTab(connectionId: tab.connectionId, document: tab.document,
-                                  workspaceConnectionIds: workspaceConnections(tab.workspaceId), allowed: allowed)
-    }
-
-    /// A tab the client may use. A tab that is not shared reads as one that
-    /// does not exist, so a client cannot learn what it cannot see.
+    /// A tab the client may use. A tab that is not shared with this app
+    /// reads as one that does not exist, so a client cannot probe other tabs.
     private static func locate(_ tabId: String) throws -> Located {
         guard let session = state.session(owningTabId: tabId),
               let tab = session.tabs.first(where: { $0.id == tabId }),
-              isShared(tab, allowed: allowed),
+              isShared(tab),
               let controller = delegate?.contentController(for: session) else {
             throw MCPToolError.notFound("No open tab shared with this app has the id \(tabId). Call list_tabs for the tabs you can use.")
         }
@@ -133,22 +124,6 @@ enum MCPToolHandlers {
         return card
     }
 
-    /// A connection the client may use. One the user has not shared reads
-    /// as one that does not exist.
-    private static func connection(_ id: String) throws -> ConnectionConfig {
-        guard let config = state.connections.first(where: { $0.id == id }), shares(config) else {
-            throw MCPToolError.notFound("No connection shared with this app has the id \(id). Call list_connections for the ones you can use.")
-        }
-        return config
-    }
-
-    /// The window to open things in: the frontmost Pharos window, made
-    /// (without activating Pharos) when there is none.
-    private static func ensureWindow() {
-        guard let delegate, delegate.windowControllers.isEmpty else { return }
-        delegate.showMainWindow()
-    }
-
     /// Wait on the main actor, a little at a time, until `condition` holds.
     private static func wait(seconds: Double, until condition: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
@@ -159,35 +134,6 @@ enum MCPToolHandlers {
         return true
     }
 
-    private static let isoFormatter = ISO8601DateFormatter()
-
-    // MARK: - Connections
-
-    private static func listConnections() -> JSONValue {
-        let rows: [JSONValue] = state.connections.filter(shares).map { c in
-            [
-                "id": .string(c.id),
-                "name": .string(c.name),
-                "engine": .string(c.engine.rawValue),
-                "database": .string(c.database),
-                "default_schema": .string(c.effectiveDefaultSchema),
-                "status": .string(state.status(for: c.id).rawValue),
-                "read_only": .bool(c.readOnly),
-            ]
-        }
-        var out: [String: JSONValue] = ["connections": .array(rows)]
-        if rows.isEmpty {
-            out["message"] = .string("The user has not shared any connection with \(isLocal ? "local" : "cloud") AI apps. In Pharos, File ▸ Manage Connections… has an “AI apps” choice for each connection.")
-        }
-        return .object(out)
-    }
-
-    private static func connect(_ args: MCPArguments) async throws -> JSONValue {
-        let config = try connection(try args.string("connection_id"))
-        try await ensureConnected(config.id)
-        return ["connection_id": .string(config.id), "name": .string(config.name), "status": "connected"]
-    }
-
     private static func ensureConnected(_ connectionId: String) async throws {
         do {
             try await PharosIntentBridge.ensureConnected(connectionId)
@@ -196,18 +142,26 @@ enum MCPToolHandlers {
         }
     }
 
-    // MARK: - Tabs, Sessions, workspaces
+    private static let isoFormatter = ISO8601DateFormatter()
+
+    // MARK: - Tabs & Schema Introspection
 
     private static func describe(tab: QueryTab) -> JSONValue {
-        let connectionName = tab.connectionId.flatMap { id in state.connections.first { $0.id == id }?.name }
+        let config = tab.connectionId.flatMap { id in state.connections.first { $0.id == id } }
+        let status = tab.connectionId.map { state.status(for: $0).rawValue }
+        let allowedSchema = MCPAccessPolicy.effectiveAllowedSchema(tabSchema: tab.schemaName,
+                                                                   restrictToSchema: tab.mcpRestrictToSchema)
         return [
             "id": .string(tab.id),
             "name": .string(tab.name),
-            "connection_id": .optional(tab.connectionId),
-            "connection_name": .optional(connectionName),
+            "connection_name": .optional(config?.name),
+            "engine": .optional(config?.engine.rawValue),
+            "database": .optional(config?.database),
+            "connection_status": .optional(status),
+            "read_only": .bool(config?.readOnly ?? false),
             "schema": .optional(tab.schemaName),
+            "schema_restricted": .bool(allowedSchema != nil),
             "saved_session_id": .optional(tab.savedQueryId),
-            "workspace_id": .optional(tab.workspaceId),
             "file": .optional(tab.sourceURL?.path),
             "card_count": .int(tab.document.cards.count),
             "has_unsaved_changes": .bool(tab.isDirty),
@@ -217,159 +171,149 @@ enum MCPToolHandlers {
 
     private static func listTabs() -> JSONValue {
         let key = state.keySession
-        let allowed = allowed
         let tabs: [JSONValue] = state.sessions.flatMap { session in
-            session.tabs.filter { isShared($0, allowed: allowed) }.map { tab -> JSONValue in
+            session.tabs.filter(isShared).map { tab -> JSONValue in
                 guard case var .object(o) = describe(tab: tab) else { return .null }
                 o["is_front"] = .bool(session === key)
                 return .object(o)
             }
         }
-        return ["tabs": .array(tabs)]
+        var out: [String: JSONValue] = ["tabs": .array(tabs)]
+        if tabs.isEmpty {
+            out["message"] = .string("No open tab is shared with this app. Ask the user to open the query tab in Pharos, click the AI Apps (MCP) button in the editor toolbar, and enable this app.")
+        }
+        return .object(out)
     }
 
-    private static func listSavedSessions(_ args: MCPArguments) throws -> JSONValue {
-        let all: [SavedQuery]
-        do { all = try PharosCore.loadSavedQueries() } catch {
-            throw MCPToolError.failed("Pharos could not read its library: \(error.localizedDescription)")
+    private static func listTables(_ args: MCPArguments) async throws -> JSONValue {
+        let located = try locate(try args.string("tab_id"))
+        guard let connectionId = located.tab.connectionId else {
+            throw MCPToolError.refused("Tab “\(located.tab.name)” has no database connection.")
         }
+        try await ensureConnected(connectionId)
+        let allowedSchema = MCPAccessPolicy.effectiveAllowedSchema(
+            tabSchema: located.tab.schemaName,
+            restrictToSchema: located.tab.mcpRestrictToSchema
+        )
         let search = args.optionalString("search")?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
-        let allowed = allowed
-        let rows: [JSONValue] = all
-            .filter { search.isEmpty || $0.name.lowercased().contains(search) || ($0.folder ?? "").lowercased().contains(search) }
-            .filter { isShared($0, allowed: allowed) }
-            .map { q in
-                let open = state.findTab { $0.savedQueryId == q.id && isShared($0, allowed: allowed) }?.tab.id
-                return [
-                    "id": .string(q.id),
-                    "name": .string(q.name),
-                    "folder": .optional(q.folder),
-                    "connection_id": .optional(q.connectionId),
-                    "updated_at": .string(q.updatedAt),
-                    "has_saved_results": .bool(q.hasSavedResults),
-                    "open_tab_id": .optional(open),
-                ]
+
+        let tables: [TableInfo]
+        do {
+            if let allowedSchema {
+                tables = try await PharosCore.getTables(connectionId: connectionId, schema: allowedSchema)
+            } else {
+                let schemas = try await PharosCore.getSchemas(connectionId: connectionId)
+                var all: [TableInfo] = []
+                for schema in schemas {
+                    let rows = try await PharosCore.getTables(connectionId: connectionId, schema: schema.name)
+                    all.append(contentsOf: rows)
+                }
+                tables = all
             }
-        return ["saved_sessions": .array(rows)]
-    }
-
-    private static func isShared(_ session: SavedQuery, allowed: Set<String>) -> Bool {
-        MCPAccessPolicy.allowsSession(connectionId: session.connectionId,
-                                      document: CardPersistence.decode(json: session.cardsJson, text: session.sql),
-                                      allowed: allowed)
-    }
-
-    private static func isShared(workspaceId: String, allowed: Set<String>) -> Bool {
-        guard let ids = workspaceConnections(workspaceId) else { return false }
-        return MCPAccessPolicy.allowsWorkspace(connectionIds: ids, allowed: allowed)
-    }
-
-    private static func listWorkspaces(_ args: MCPArguments) throws -> JSONValue {
-        let limit = try args.int("limit", default: 25, range: 1...200)
-        let search = args.optionalString("search")?.trimmingCharacters(in: .whitespaces)
-        let allowed = allowed
-        let summaries: [WorkspaceSummary]
-        do {
-            summaries = try MCPAccessPolicy.filteredPage(offset: 0, limit: limit, fetch: { offset, count in
-                try PharosCore.loadWorkspaces(filter: .init(search: (search?.isEmpty ?? true) ? nil : search,
-                                                            limit: count, offset: offset))
-            }, keep: { isShared(workspaceId: $0.id, allowed: allowed) }).items
         } catch {
-            throw MCPToolError.failed("Pharos could not read its Results History: \(error.localizedDescription)")
+            throw MCPToolError.failed("Pharos could not list tables: \(error.localizedDescription)")
         }
-        let rows: [JSONValue] = summaries.map { w -> JSONValue in
-            [
-                "id": .string(w.id),
-                "name": .string(w.name),
-                "connection_name": .string(w.connectionName),
-                "query_count": .int(w.queryCount),
-                "last_activity_at": .string(w.lastActivityAt),
-                "open_tab_id": .optional(state.findTab { $0.workspaceId == w.id && isShared($0, allowed: allowed) }?.tab.id),
-            ]
-        }
-        return ["workspaces": .array(rows)]
-    }
 
-    private static func searchHistory(_ args: MCPArguments) throws -> JSONValue {
-        let limit = try args.int("limit", default: 25, range: 1...200)
-        let offset = try args.int("offset", default: 0, range: 0...Int(Int32.max))
-        let maxSQL = try args.int("max_sql_chars", default: 2_000, range: 50...MCPToolCatalog.maxCellChars)
-        let statusText = args.optionalString("status") ?? "all"
-        guard let status = QueryHistoryStatusScope(rawValue: statusText) else {
-            throw MCPToolError.invalidArgument("“status” must be all, succeeded or failed.")
-        }
-        let connectionId = args.optionalString("connection_id")
-        if let connectionId { _ = try connection(connectionId) }
-        let search = args.optionalString("search")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let allowed = allowed
-        let page: (items: [QueryHistoryEntry], next: Int?)
-        do {
-            // Read in pages and keep the shared connections' entries; offsets
-            // count history rows, so paging on never repeats or skips one.
-            page = try MCPAccessPolicy.filteredPage(offset: offset, limit: limit, fetch: { from, count in
-                var filter = QueryHistoryFilter(connectionId: connectionId,
-                                                search: (search?.isEmpty ?? true) ? nil : search,
-                                                limit: count, offset: from)
-                filter.status = status
-                return try PharosCore.loadQueryHistory(filter: filter)
-            }, keep: { e in
-                // An entry that keeps no `{{name}}` form has no token to go by.
-                MCPAccessPolicy.allowsHistoryEntry(
-                    connectionId: e.connectionId,
-                    withheld: withheldNames(in: [e.rawSql], connectionId: e.connectionId,
-                                            filledInAt: historyFilledInAt(e)),
-                    allowed: allowed)
-            })
-        } catch {
-            throw MCPToolError.failed("Pharos could not read its query history: \(error.localizedDescription)")
-        }
-        let rows: [JSONValue] = page.items.map { e in
-            let (sql, _) = MCPResultShaper.cut(e.sql, to: maxSQL)
+        let filtered = tables.filter { search.isEmpty || $0.name.lowercased().contains(search) }
+        let rows: [JSONValue] = filtered.map { t in
             var o: [String: JSONValue] = [
-                "id": .string(e.id),
-                "connection_id": .string(e.connectionId),
-                "connection_name": .string(e.connectionName),
-                "sql": .string(sql),
-                "executed_at": .string(e.executedAt),
-                "execution_time_ms": .int(Int(e.executionTimeMs)),
-                "status": .string(e.isSucceeded ? "succeeded" : e.status),
-                "schema": .optional(e.schema),
-                "tables": .optional(e.tableNames),
+                "schema": .string(t.schemaName),
+                "name": .string(t.name),
+                "type": .string(t.tableType.rawValue),
             ]
-            if let n = e.rowCount { o["row_count"] = .int(Int(n)) }
-            if let error = e.errorMessage { o["error"] = .string(error) }
+            if let est = t.rowCountEstimate { o["row_count_estimate"] = .int(Int(est)) }
             return .object(o)
         }
         return [
-            "entries": .array(rows),
-            "next_offset": .optional(page.next),
+            "tab_id": .string(located.tab.id),
+            "schema": .optional(allowedSchema),
+            "schema_restricted": .bool(allowedSchema != nil),
+            "tables": .array(rows),
         ]
     }
 
-    /// When a history entry's SQL was filled in: its recorded time less the
-    /// time it took, or nil when the time cannot be read.
-    private static func historyFilledInAt(_ entry: QueryHistoryEntry) -> Date? {
-        LenientISO8601.date(from: entry.executedAt).map {
-            filledInAt(finishedAt: $0, executionTimeMs: UInt64(max(0, entry.executionTimeMs)))
+    private static func describeTable(_ args: MCPArguments) async throws -> JSONValue {
+        let located = try locate(try args.string("tab_id"))
+        guard let connectionId = located.tab.connectionId else {
+            throw MCPToolError.refused("Tab “\(located.tab.name)” has no database connection.")
         }
+        let table = try args.string("table")
+        let allowedSchema = MCPAccessPolicy.effectiveAllowedSchema(
+            tabSchema: located.tab.schemaName,
+            restrictToSchema: located.tab.mcpRestrictToSchema
+        )
+        let requestedSchema = args.optionalString("schema")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let schema: String
+        if let allowedSchema {
+            if let requested = requestedSchema, !requested.isEmpty,
+               requested.caseInsensitiveCompare(allowedSchema) != .orderedSame {
+                throw MCPToolError.refused("This tab is locked to schema “\(allowedSchema)”, so tables in “\(requested)” cannot be inspected.")
+            }
+            schema = allowedSchema
+        } else {
+            let fallback = state.connections.first { $0.id == connectionId }?.effectiveDefaultSchema ?? "public"
+            schema = (requestedSchema?.isEmpty == false ? requestedSchema : nil) ?? located.tab.schemaName ?? fallback
+        }
+
+        try await ensureConnected(connectionId)
+        let tables: [TableInfo]
+        do {
+            tables = try await PharosCore.getTables(connectionId: connectionId, schema: schema)
+        } catch {
+            throw MCPToolError.failed("Pharos could not check tables in schema “\(schema)”: \(error.localizedDescription)")
+        }
+        guard let matched = tables.first(where: { $0.name == table })
+            ?? tables.first(where: { $0.name.caseInsensitiveCompare(table) == .orderedSame }) else {
+            throw MCPToolError.notFound("No table or view named “\(table)” exists in schema “\(schema)”. Call list_tables for available objects.")
+        }
+
+        let columns: [ColumnInfo]
+        do {
+            columns = try await PharosCore.getColumns(connectionId: connectionId, schema: schema, table: matched.name)
+        } catch {
+            throw MCPToolError.failed("Pharos could not describe “\(matched.name)”: \(error.localizedDescription)")
+        }
+
+        let colRows: [JSONValue] = columns.map { col in
+            [
+                "name": .string(col.name),
+                "data_type": .string(col.dataType),
+                "is_nullable": .bool(col.isNullable),
+                "is_primary_key": .bool(col.isPrimaryKey),
+                "ordinal_position": .int(Int(col.ordinalPosition)),
+                "default_value": .optional(col.columnDefault),
+            ]
+        }
+        return [
+            "tab_id": .string(located.tab.id),
+            "schema": .string(schema),
+            "table": .string(matched.name),
+            "type": .string(matched.tableType.rawValue),
+            "columns": .array(colRows),
+        ]
     }
 
+    // MARK: - Variables
+
     private static func listVariables(_ args: MCPArguments) throws -> JSONValue {
+        let located = try locate(try args.string("tab_id"))
+        guard let connectionId = located.tab.connectionId else {
+            throw MCPToolError.refused("Tab “\(located.tab.name)” has no database connection.")
+        }
         let store = QueryVariableStore.shared
         try? store.loadIfNeeded()
-        let connectionId = args.optionalString("connection_id")
-        if let connectionId { _ = try connection(connectionId) }
-        let variables = connectionId.map { store.available(for: $0) } ?? store.variables
+        let variables = store.available(for: connectionId)
         let shareValues = sharesVariableValues
-        let allowed = allowed
-        // A variable the user has not shared with this app, or one linked
-        // only to connections they have not shared, is not shown; a linked
-        // one shows only its shared links.
-        let rows: [JSONValue] = MCPVariableAccess.usable(variables, isLocal: isLocal, allowed: allowed).map { v in
+        let allowed = grantedConnections
+        let rows: [JSONValue] = MCPVariableAccess.usable(variables, isLocal: isLocal, allowed: [connectionId]).map { v in
             describe(variable: v, links: MCPAccessPolicy.variableLinks(v.connectionIds, allowed: allowed).links,
                      shareValues: shareValues)
         }
-        var out: [String: JSONValue] = ["variables": .array(rows), "values_shared": .bool(shareValues)]
+        var out: [String: JSONValue] = [
+            "tab_id": .string(located.tab.id),
+            "variables": .array(rows),
+            "values_shared": .bool(shareValues),
+        ]
         var notes = ["Only the variables the user shares with this app are listed: they choose each one's AI apps in Pharos's Variable Manager. A card that uses any other {{name}} does not run for this app."]
         if !shareValues {
             notes.append("Values are not shared with this app: the user can allow it in Pharos, Settings ▸ Security & Privacy ▸ AI apps that can read variable values. run_card fills them in either way.")
@@ -404,17 +348,18 @@ enum MCPToolHandlers {
         return store
     }
 
-    /// A variable the client may change or delete. One it cannot see reads
-    /// as one that does not exist.
-    private static func changeableVariable(_ id: String, in store: QueryVariableStore) throws -> QueryVariable {
-        let allowed = allowed
+    /// A variable the client may change or delete on `connectionId`. One it
+    /// cannot see reads as one that does not exist.
+    private static func changeableVariable(_ id: String, on connectionId: String,
+                                           in store: QueryVariableStore,
+                                           grantedConnections: Set<String>) throws -> QueryVariable {
         guard let uuid = UUID(uuidString: id),
               let variable = store.variables.first(where: { $0.id == uuid }), !variable.name.isEmpty,
-              MCPVariableAccess.allows(variable, isLocal: isLocal, allowed: allowed) else {
-            throw MCPToolError.notFound("No variable shared with this app has the id \(id). Call list_variables for the ones you can use.")
+              MCPVariableAccess.allows(variable, isLocal: isLocal, allowed: [connectionId]) else {
+            throw MCPToolError.notFound("No variable shared with this app on this tab has the id \(id). Call list_variables for the ones you can use.")
         }
-        guard MCPAccessPolicy.allowsVariableChange(variable.connectionIds, allowed: allowed) else {
-            throw MCPToolError.refused("{{\(variable.name)}} is also linked to a connection that is not shared with this app, so only the user can change it, in Pharos's Variable Manager.")
+        guard MCPAccessPolicy.allowsVariableChange(variable.connectionIds, allowed: grantedConnections) else {
+            throw MCPToolError.refused("{{\(variable.name)}} is also linked to a connection not shared with this app, so only the user can change it, in Pharos's Variable Manager.")
         }
         return variable
     }
@@ -423,7 +368,6 @@ enum MCPToolHandlers {
         guard VariableSubstitutor.isValidName(name) else {
             throw MCPToolError.invalidArgument("“\(name)” is not a variable name: use letters, digits and underscores, with at least one letter or underscore, and no {{ }}.")
         }
-        // As the Variable Manager: exact, once the stored name is trimmed.
         if variables.contains(where: { $0.id != id && $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == name }) {
             throw MCPToolError.refused("A variable named {{\(name)}} already exists, though it may be one this app cannot see. Choose another name.")
         }
@@ -450,23 +394,13 @@ enum MCPToolHandlers {
         return value
     }
 
-    /// The `connection_ids` asked for: each one shared with this app.
-    private static func variableLinks(_ args: MCPArguments) throws -> [String] {
-        var links: [String] = []
-        for id in try args.stringArray("connection_ids") where !links.contains(id) {
-            links.append(try connection(id).id)
-        }
-        return links
-    }
-
     private static func saveVariables(_ variables: [QueryVariable], in store: QueryVariableStore) throws {
         do { try store.save(variables) } catch {
             throw MCPToolError.failed("Pharos could not save its variables: \(error.localizedDescription)")
         }
     }
 
-    // What the user reads in the confirmation. A variable's text came from
-    // the client or from a database: escaped, like the client's name.
+    // What the user reads in the confirmation.
 
     private static func sheetText(forValue value: String) -> String {
         guard !value.isEmpty else { return String(localized: "(empty)") }
@@ -484,13 +418,10 @@ enum MCPToolHandlers {
         return "\(label): \(old) → \(new)"
     }
 
-    /// Ask the user, in Pharos, to allow a variable change. Returns only when
-    /// they did (false), or when they let this app change variables without
-    /// asking (true); anything else throws, and nothing has changed.
+    /// Ask the user, in Pharos, to allow a variable change.
     private static func confirmVariableChange(_ client: MCPClientInfo, message: String, lines: [String],
                                               action: String, destructive: Bool) async throws -> Bool {
         if state.settings.security.mcpUnconfirmedVariableChanges.allows(isLocal: isLocal) { return true }
-        ensureWindow()
         guard let session = state.keySession, let controller = delegate?.contentController(for: session) else {
             throw MCPToolError.failed("Pharos has no window to ask the user in.")
         }
@@ -507,27 +438,26 @@ enum MCPToolHandlers {
         }
     }
 
-    /// Say in the window what a client changed without asking, once it is saved.
     private static func noteUnaskedVariableChange(_ message: String) {
         guard let session = state.keySession, let controller = delegate?.contentController(for: session) else { return }
         controller.showAgentNotice(message, duration: 5)
     }
 
-    /// The Variable Manager stays usable behind the sheet, and what the user
-    /// allowed was the variable as the sheet showed it.
     private static let variableChangedMeanwhile = MCPToolError.refused(
         "The variable changed while Pharos was waiting for the user's answer, so nothing was saved. Call list_variables and try again.")
 
     private static func createVariable(_ args: MCPArguments, client: MCPClientInfo) async throws -> JSONValue {
+        let located = try locate(try args.string("tab_id"))
+        guard let connectionId = located.tab.connectionId else {
+            throw MCPToolError.refused("Tab “\(located.tab.name)” has no database connection.")
+        }
         let store = try loadedVariables()
         let name = try args.string("name")
         try checkVariableName(name, in: store.variables, excluding: nil)
         let type = try variableType(args)
         let value = try variableValue(args)
         try checkVariableValue(value, as: type)
-        let links = args.has("connection_ids") ? try variableLinks(args) : []
-        // Shared at the level of the app that made it, and no wider: a Local
-        // app's variable does not reach Cloud apps unless the user says so.
+        let links = [connectionId]
         let access: VariableAIAccess = isLocal ? .local : .all
 
         let who = DisplayEscape.escaped(client.displayName)
@@ -549,22 +479,25 @@ enum MCPToolHandlers {
     }
 
     private static func updateVariable(_ args: MCPArguments, client: MCPClientInfo) async throws -> JSONValue {
+        let located = try locate(try args.string("tab_id"))
+        guard let connectionId = located.tab.connectionId else {
+            throw MCPToolError.refused("Tab “\(located.tab.name)” has no database connection.")
+        }
         let store = try loadedVariables()
         let id = try args.string("variable_id")
-        let original = try changeableVariable(id, in: store)
-        guard args.has("name") || args.has("type") || args.has("value") || args.has("connection_ids") else {
-            throw MCPToolError.invalidArgument("Give name, type, value or connection_ids to change.")
+        let granted = grantedConnections
+        let original = try changeableVariable(id, on: connectionId, in: store, grantedConnections: granted)
+        guard args.has("name") || args.has("type") || args.has("value") else {
+            throw MCPToolError.invalidArgument("Give name, type, or value to change.")
         }
         let name = args.has("name") ? try args.string("name") : nil
         let type = args.has("type") ? try variableType(args) : nil
         let value = args.has("value") ? try variableValue(args) : nil
-        let links = args.has("connection_ids") ? try variableLinks(args) : nil
 
         if let name { try checkVariableName(name, in: store.variables, excluding: original.id) }
         if let value {
             try checkVariableValue(value, as: type ?? original.type)
         } else if let type, type != original.type {
-            // Whether the hidden value fits a type says something about it.
             guard sharesVariableValues else {
                 throw MCPToolError.refused("This app cannot read variable values, so give a value along with the new type.")
             }
@@ -575,14 +508,11 @@ enum MCPToolHandlers {
         updated.name = name ?? original.name
         updated.type = type ?? original.type
         updated.value = value ?? original.value
-        updated.connectionIds = links ?? original.connectionIds
 
         var lines: [String] = []
         if name != nil { lines.append(sheetLine(String(localized: "Name"), from: original.name, to: updated.name)) }
         if type != nil { lines.append(sheetLine(String(localized: "Type"), from: original.type.displayName, to: updated.type.displayName)) }
         if value != nil { lines.append(sheetLine(String(localized: "Value"), from: sheetText(forValue: original.value), to: sheetText(forValue: updated.value))) }
-        lines.append(sheetLine(String(localized: "Available on"), from: sheetText(forLinks: original.connectionIds),
-                               to: sheetText(forLinks: updated.connectionIds)))
         if name != nil && updated.name != original.name {
             lines.append(String(localized: "Cards that use {{\(original.name)}} are not rewritten."))
         }
@@ -592,7 +522,9 @@ enum MCPToolHandlers {
             client, message: String(localized: "\(who) wants to change the variable {{\(original.name)}}"),
             lines: lines, action: String(localized: "Change"), destructive: true)
 
-        guard try changeableVariable(id, in: store) == original else { throw variableChangedMeanwhile }
+        guard try changeableVariable(id, on: connectionId, in: store, grantedConnections: grantedConnections) == original else {
+            throw variableChangedMeanwhile
+        }
         if name != nil { try checkVariableName(updated.name, in: store.variables, excluding: original.id) }
         try saveVariables(store.variables.map { $0.id == original.id ? updated : $0 }, in: store)
         Log.ui.info("MCP client \(client.displayName, privacy: .public) changed a variable")
@@ -602,9 +534,14 @@ enum MCPToolHandlers {
     }
 
     private static func deleteVariable(_ args: MCPArguments, client: MCPClientInfo) async throws -> JSONValue {
+        let located = try locate(try args.string("tab_id"))
+        guard let connectionId = located.tab.connectionId else {
+            throw MCPToolError.refused("Tab “\(located.tab.name)” has no database connection.")
+        }
         let store = try loadedVariables()
         let id = try args.string("variable_id")
-        let original = try changeableVariable(id, in: store)
+        let granted = grantedConnections
+        let original = try changeableVariable(id, on: connectionId, in: store, grantedConnections: granted)
 
         let who = DisplayEscape.escaped(client.displayName)
         let unasked = try await confirmVariableChange(
@@ -613,77 +550,13 @@ enum MCPToolHandlers {
                     String(localized: "Cards that use it cannot run until it is defined again.")],
             action: String(localized: "Delete"), destructive: true)
 
-        guard try changeableVariable(id, in: store) == original else { throw variableChangedMeanwhile }
+        guard try changeableVariable(id, on: connectionId, in: store, grantedConnections: grantedConnections) == original else {
+            throw variableChangedMeanwhile
+        }
         try saveVariables(store.variables.filter { $0.id != original.id }, in: store)
         Log.ui.info("MCP client \(client.displayName, privacy: .public) deleted a variable")
         if unasked { noteUnaskedVariableChange(String(localized: "\(who) deleted the variable {{\(original.name)}}.")) }
         return ["deleted": true, "name": .string(original.name)]
-    }
-
-    private static func openSession(_ args: MCPArguments) async throws -> JSONValue {
-        let sessionId = args.optionalString("saved_session_id")
-        let workspaceId = args.optionalString("workspace_id")
-        guard (sessionId == nil) != (workspaceId == nil) else {
-            throw MCPToolError.invalidArgument("Give saved_session_id or workspace_id, not both and not neither.")
-        }
-        ensureWindow()
-        if let sessionId {
-            guard let stored = SavedQueryEntity.stored(id: sessionId), isShared(stored, allowed: allowed) else {
-                throw MCPToolError.notFound("No saved Session shared with this app has the id \(sessionId). Call list_saved_sessions.")
-            }
-            // "Open in Tab", the sidebar's own path: an open tab is fronted,
-            // not opened twice.
-            NotificationCenter.default.post(name: .openSavedQuery, object: nil,
-                                            userInfo: ["query": stored, "mode": SessionOpenMode.restore.rawValue])
-            guard await wait(seconds: 5, until: { state.findTab { $0.savedQueryId == sessionId } != nil }),
-                  let found = state.findTab(where: { $0.savedQueryId == sessionId }) else {
-                throw MCPToolError.failed("Pharos did not open “\(stored.name)”.")
-            }
-            guard isShared(found.tab, allowed: allowed) else { throw notSharedAfterOpening }
-            return ["tab": describe(tab: found.tab)]
-        }
-        let id = workspaceId!
-        guard isShared(workspaceId: id, allowed: allowed) else {
-            throw MCPToolError.notFound("No workspace shared with this app has the id \(id). Call list_workspaces.")
-        }
-        NotificationCenter.default.post(name: .openWorkspace, object: nil, userInfo: ["workspaceId": id])
-        guard await wait(seconds: 5, until: { state.findTab { $0.workspaceId == id } != nil }),
-              let found = state.findTab(where: { $0.workspaceId == id }) else {
-            throw MCPToolError.notFound("Pharos did not open a workspace with the id \(id). Call list_workspaces.")
-        }
-        guard isShared(found.tab, allowed: allowed) else { throw notSharedAfterOpening }
-        return ["tab": describe(tab: found.tab)]
-    }
-
-    /// The item was already open in a tab the user has since moved to a
-    /// connection they do not share.
-    private static let notSharedAfterOpening = MCPToolError.refused(
-        "Pharos showed it in a tab that is not shared with AI apps (its connection, or a result in it, is on a connection the user has not shared).")
-
-    /// A new tab on `connectionId`, connecting in the background.
-    private static func makeTab(connectionId: String, name: String?) throws -> Located {
-        let config = try connection(connectionId)
-        guard let delegate else { throw MCPToolError.failed("Pharos has no window to open a tab in.") }
-        let controller = delegate.openItem(QueryTab(name: state.nextTabName()))
-        guard let tab = controller.session.tab else { throw MCPToolError.failed("Pharos could not open a tab.") }
-        state.useConnection(config.id, forTabId: tab.id, in: controller.session)
-        if let name = name.map(AuthoredLabelSanitizer.committed), !name.isEmpty {
-            controller.session.updateTab(id: tab.id) {
-                $0.name = name
-                $0.nameIsCustom = true
-            }
-        }
-        if state.status(for: config.id) == .disconnected || state.status(for: config.id) == .error {
-            state.markQuietConnect(config.id)
-            state.connect(id: config.id)
-        }
-        return try locate(tab.id)
-    }
-
-    private static func createTab(_ args: MCPArguments, client: MCPClientInfo) throws -> JSONValue {
-        let located = try makeTab(connectionId: try args.string("connection_id"), name: args.optionalString("name"))
-        located.controller.showAgentNotice(String(localized: "\(client.displayName) opened this tab."))
-        return ["tab": describe(tab: located.tab)]
     }
 
     // MARK: - Cards
@@ -713,8 +586,6 @@ enum MCPToolHandlers {
             "has_result": .bool(located.session.resultStore[located.tab.id].result(forCard: card.id)?.hasResult ?? false),
             "is_displayed": .bool(located.tab.document.displayedCardId == card.id),
         ]
-        // What a run sent, returned and failed with carries the values it was
-        // filled in with: withheld while it used a variable this app may not.
         var withheld = withheldFromResult(of: card, in: located)
         if let run = card.lastRun {
             var r: [String: JSONValue] = [
@@ -762,12 +633,7 @@ enum MCPToolHandlers {
 
     private static func createCard(_ args: MCPArguments, client: MCPClientInfo) throws -> JSONValue {
         let sql = try args.string("sql")
-        let tabId = args.optionalString("tab_id")
-        let connectionId = args.optionalString("connection_id")
-        guard (tabId == nil) != (connectionId == nil) else {
-            throw MCPToolError.invalidArgument("Give tab_id (an open tab) or connection_id (a new tab), not both and not neither.")
-        }
-        var located = try tabId.map(locate) ?? makeTab(connectionId: connectionId!, name: nil)
+        var located = try locate(try args.string("tab_id"))
         let after = args.optionalString("after_card_id")
         if let after { _ = try card(after, in: located) }
         let name = args.optionalString("name").map(AuthoredLabelSanitizer.committed).flatMap { $0.isEmpty ? nil : $0 }
@@ -836,44 +702,56 @@ enum MCPToolHandlers {
             throw MCPToolError.refused("This card has no SQL. Give it some with update_card.")
         }
         guard let connectionId = located.tab.connectionId else {
-            throw MCPToolError.refused("Tab “\(located.tab.name)” has no connection. Create a card with connection_id for a tab that has one.")
+            throw MCPToolError.refused("Tab “\(located.tab.name)” has no connection. Choose one in Pharos.")
         }
         let tabId = located.tab.id
         let controller = located.controller
-        // What the tab held before this run, to tell which card it lands on.
+        let allowedSchema = MCPAccessPolicy.effectiveAllowedSchema(
+            tabSchema: located.tab.schemaName,
+            restrictToSchema: located.tab.mcpRestrictToSchema
+        )
         var runIdsBefore = Set(located.tab.document.cards.compactMap { $0.lastRun?.runId })
         var failureBefore = card.lastFailureId
 
         if controller.runPhase(ofCard: cardId, inTab: tabId) == .idle {
-            // Checked here as well as in `startJob`, so the client hears why
-            // instead of the Variable Manager opening in front of the user.
-            // Filled in only with the variables the user shares with this
-            // app: one they do not reads as one that is not defined.
             let rendered = VariableSubstitutor.render(card.sql, with: usableVariables(for: connectionId))
             if !rendered.unresolved.isEmpty || !rendered.invalid.isEmpty {
                 let parts = rendered.unresolved.map { "{{\($0)}} is not defined for this connection, or the user has not shared it with this app (Variable Manager, AI apps)" }
                     + rendered.invalid.map { "{{\($0.name)}}: \($0.reason)" }
                 throw MCPToolError.refused("The card's variables cannot be filled in: \(parts.joined(separator: "; ")). Fix them with list_variables and create_variable or update_variable, which the user confirms, or ask the user to in Pharos's Variable Manager.")
             }
-            // Anything but a plain read of the database (`MCPStatementPolicy`):
-            // a write, more than one statement, a file or another server.
             let engine = state.connections.first { $0.id == connectionId }?.engine ?? .postgres
-            let reasons = MCPStatementPolicy.reasons(in: rendered.sql, duckDB: engine == .duckdb)
+            let duckDB = engine == .duckdb
+            if let allowedSchema,
+               let violation = MCPStatementPolicy.schemaViolation(in: rendered.sql, allowedSchema: allowedSchema, duckDB: duckDB) {
+                throw MCPToolError.refused(violation)
+            }
+            let reasons = MCPStatementPolicy.reasons(in: rendered.sql, duckDB: duckDB)
             if !reasons.isEmpty && !state.settings.security.mcpWrites.allows(isLocal: isLocal) {
-                throw MCPToolError.refused("Pharos lets this app run only statements that read the database: one SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW\(engine == .duckdb ? " (or FROM, DESCRIBE, SUMMARIZE)" : ""), with nothing that changes data or reaches files or other servers. This card has \(reasons.joined(separator: ", ")). The user can allow it in Pharos: Settings ▸ Security & Privacy ▸ AI apps that can change data. Each run is then confirmed in Pharos, unless the user also lets this app change data without asking.")
+                throw MCPToolError.refused("Pharos lets this app run only statements that read the database: one SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW\(duckDB ? " (or FROM, DESCRIBE, SUMMARIZE)" : ""), with nothing that changes data or reaches files or other servers. This card has \(reasons.joined(separator: ", ")). The user can allow it in Pharos: Settings ▸ Security & Privacy ▸ AI apps that can change data. Each run is then confirmed in Pharos, unless the user also lets this app change data without asking.")
             }
             try await ensureConnected(connectionId)
             located = try locate(tabId)
             guard located.tab.document.card(cardId) != nil else {
                 throw MCPToolError.notFound("The card was deleted.")
             }
+            guard located.tab.connectionId == connectionId,
+                  MCPAccessPolicy.effectiveAllowedSchema(
+                    tabSchema: located.tab.schemaName,
+                    restrictToSchema: located.tab.mcpRestrictToSchema
+                  ) == allowedSchema else {
+                throw MCPToolError.refused("This tab's connection or schema changed before the run could start. Inspect list_tabs and try again.")
+            }
             runIdsBefore = Set(located.tab.document.cards.compactMap { $0.lastRun?.runId })
             failureBefore = located.tab.document.card(cardId)?.lastFailureId
-            controller.agentRunCardIds[cardId] = client
-            if isLocal { controller.agentLocalCardIds.insert(cardId) }
-            if state.settings.security.mcpUnconfirmedWrites.allows(isLocal: isLocal) {
-                controller.agentUnconfirmedCardIds.insert(cardId)
-            }
+            controller.agentRunRequests[cardId] = ContentViewController.AgentRunRequest(
+                client: client,
+                appId: appId,
+                isLocal: isLocal,
+                unconfirmed: state.settings.security.mcpUnconfirmedWrites.allows(isLocal: isLocal),
+                allowedSchema: allowedSchema,
+                connectionId: connectionId
+            )
             controller.runCard(cardId, mode: replace ? .replace : .run, inTab: tabId)
             controller.showAgentNotice(String(localized: "\(client.displayName) ran a card."))
         }
@@ -885,8 +763,6 @@ enum MCPToolHandlers {
         located = try locate(tabId)
         let phase = controller.runPhase(ofCard: cardId, inTab: tabId)
         if phase != .idle {
-            // `agentRunCardIds` stays: a card still queued must be confirmed
-            // when its job starts; `startJob` takes the mark then.
             let note = phase == .awaitingConfirmation
                 ? "The user has not answered Pharos's confirmation yet."
                 : "The run has not finished yet."
@@ -898,8 +774,6 @@ enum MCPToolHandlers {
             ]
         }
 
-        // Which card the result went on: an edited card that had run splits,
-        // and its new version carries the run (`CardDocument.completeRun`).
         if let resultCard = located.tab.document.cards.first(where: { c in
             c.lastRun.map { !runIdsBefore.contains($0.runId) } ?? false
         }) {
@@ -910,8 +784,6 @@ enum MCPToolHandlers {
             if resultCard.id != cardId {
                 out["message"] = .string("The card had run before and its SQL changed, so the result is on a new version: card \(resultCard.id). The old version is locked.")
             }
-            // A run this call did not start (the user's own, already going)
-            // may have used a variable this app may not: no rows then.
             if limit > 0, withheldFromResult(of: resultCard, in: located).isEmpty,
                let result = located.session.resultStore[tabId].result(forCard: resultCard.id) {
                 out["result"] = try await page(of: result, offset: 0, limit: limit, maxCellChars: maxCell)
@@ -933,7 +805,7 @@ enum MCPToolHandlers {
         }
         return [
             "tab_id": .string(tabId), "card_id": .string(cardId), "status": "cancelled",
-            "message": "The run did not happen: the user cancelled it or answered Cancel to Pharos's confirmation, or while it waited a variable it uses stopped being shared with this app or the card came to hold more than this app may run.",
+            "message": "The run did not happen: the user cancelled it or answered Cancel to Pharos's confirmation, or while it waited the tab's MCP grant or schema changed, a variable stopped being shared, or the card came to hold more than this app may run.",
             "card": current.map { describe(card: $0, in: located) } ?? .null,
         ]
     }

@@ -40,6 +40,16 @@ pub struct SessionTab {
     /// The saved query the tab was opened from.
     #[serde(default)]
     pub saved_query_id: Option<String>,
+    /// JSON-encoded array of MCP app ids granted access to this tab.
+    #[serde(default)]
+    pub mcp_allowed_apps_json: Option<String>,
+    /// Whether MCP access on this tab is locked to `schema_name`.
+    #[serde(default = "default_true")]
+    pub mcp_restrict_to_schema: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// One main window: where it was on screen, and the tabs it held.

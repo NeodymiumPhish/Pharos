@@ -43,7 +43,7 @@ final class MCPAppsListView: NSView {
             return
         }
         for app in apps { stack.addArrangedSubview(row(for: app)) }
-        stack.addArrangedSubview(caption(String(localized: "Local: its model runs on this Mac, and it gets what you give local AI apps. Cloud: its model runs on another company's servers. Not approved and Blocked: refused.")))
+        stack.addArrangedSubview(caption(String(localized: "Local: its model runs on this Mac. Cloud: its model runs on another company's servers. Approved apps still see only the query tabs you share with them in the editor toolbar. Not approved and Blocked: refused.")))
     }
 
     private func row(for app: MCPAppRecord) -> NSView {

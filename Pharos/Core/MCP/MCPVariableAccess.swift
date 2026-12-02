@@ -3,23 +3,26 @@ import Foundation
 /// Which query variables an AI app may use, and which `{{name}}` tokens of a
 /// card or a past run it may not have filled in.
 ///
-/// A variable is the app's to use when both hold (`MCPAccessPolicy.allowsVariable`):
-/// its own "AI apps" choice (`QueryVariable.mcpAccess`, off until the user
-/// chooses in the Variable Manager) includes the app's tier, and it is global
-/// or linked to a connection shared with the app. One the app may not use
-/// reads as one that does not exist: `list_variables` leaves it out, a run
-/// that needs it is refused, and what a past run made with it is withheld.
-///
-/// Shared by `MCPToolHandlers` (the tier is the call's) and the run queue
-/// (`ContentViewController.startJob`, the tier the run was asked with).
+/// A variable is the app's to use on a granted tab when both hold
+/// (`MCPAccessPolicy.allowsVariable`): its own "AI apps" choice
+/// (`QueryVariable.mcpAccess`, off until the user chooses in the Variable
+/// Manager) includes the app's tier, and it is global or linked to a
+/// connection among the granted tab(s) (`allowed`).
 enum MCPVariableAccess {
 
-    /// The connections shared with an app of this tier.
-    static func sharedConnectionIds(isLocal: Bool, connections: [ConnectionConfig]) -> Set<String> {
-        Set(connections.filter { $0.mcpAccess.allows(isLocal: isLocal) }.map(\.id))
+    /// The connection IDs reachable by `appId` across a set of open tabs.
+    static func grantedConnectionIds(appId: String, tabs: [(connectionId: String?, allowedAppIds: [String])]) -> Set<String> {
+        var ids: Set<String> = []
+        for tab in tabs {
+            if let connId = tab.connectionId,
+               MCPAccessPolicy.allowsTab(connectionId: connId, allowedAppIds: tab.allowedAppIds, appId: appId) {
+                ids.insert(connId)
+            }
+        }
+        return ids
     }
 
-    /// Whether an app of this tier may use `variable`.
+    /// Whether an app of this tier may use `variable` given `allowed` connections.
     static func allows(_ variable: QueryVariable, isLocal: Bool, allowed: Set<String>) -> Bool {
         MCPAccessPolicy.allowsVariable(connectionIds: variable.connectionIds,
                                        sharedWithApp: variable.mcpAccess.allows(isLocal: isLocal),
@@ -34,18 +37,7 @@ enum MCPVariableAccess {
 
     /// The `{{name}}` tokens in `texts` that are not among `usable`, sorted:
     /// a variable not shared with the app, one linked elsewhere, or one that
-    /// no longer exists. The last two are withheld too, because nothing says
-    /// what value the text was filled in with.
-    ///
-    /// `filledInAt` is when the text was filled in: a past run's start, a
-    /// history entry's time. A token is then covered only by a variable that
-    /// already had the name (`QueryVariable.nameSince`). One that took it
-    /// later is a different variable: the user deleted or renamed theirs, and
-    /// an app (or the user) made another by that name. Without this, an app
-    /// could create `{{api_key}}` and be shown the runs the old one filled
-    /// in. A time that is not known (nil) is covered only by a variable that
-    /// has always had its name. Omit the argument for text being filled in
-    /// now (a card about to run).
+    /// no longer exists.
     static func withheldNames(in texts: [String?], usable: [QueryVariable], filledInAt: Date?? = .none) -> [String] {
         var referenced: Set<String> = []
         for text in texts {
@@ -65,7 +57,7 @@ enum MCPVariableAccess {
         return MCPAccessPolicy.withheldNames(referenced: referenced, usable: Set(names))
     }
 
-    /// `{{a}}` or `{{a}} and {{b}}`, for a message to the app.
+    /// `{{a}}, {{b}}`, for a message to the app.
     static func tokenList(_ names: [String]) -> String {
         names.map { "{{\($0)}}" }.joined(separator: ", ")
     }

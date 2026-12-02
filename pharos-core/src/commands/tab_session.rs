@@ -195,6 +195,9 @@ pub struct SessionRunRequest {
     /// checks what it reads first (`db::duckdb::guard`).
     #[serde(default)]
     pub guarded: bool,
+    /// When set, an AI app's run is forcibly restricted to this single schema.
+    #[serde(default)]
+    pub allowed_schema: Option<String>,
 }
 
 /// A query result from a tab session: the result, and the session after it.
@@ -855,14 +858,24 @@ async fn run_rows(live: &mut LiveSession, request: &SessionRunRequest, limit: u3
                   until: Option<tokio::time::Instant>, state: &AppState, connection_id: &str)
                   -> Result<(Vec<PgRow>, usize), ReadError> {
     let sql = request.sql.as_str();
+    let allowed_schema = request.allowed_schema.as_deref().filter(|s| !s.is_empty());
     if request.guarded {
-        return run_guarded(live, sql, limit, cancel, until, state, connection_id).await;
+        return run_guarded(live, sql, limit, allowed_schema, cancel, until, state, connection_id).await;
     }
     let s = shape(sql);
     let in_transaction = live.txn == TxnState::InTransaction;
     if request.aux && live.txn == TxnState::Failed {
         return Err(ReadError::Sql(FAILED_TRANSACTION.to_string()));
     }
+    // When `allowed_schema` is set on an unguarded run (e.g. a user-confirmed
+    // write), wrap in a transaction if idle so `SET LOCAL search_path` stays
+    // strictly scoped to this statement and does not leak past it.
+    let wrap_txn = allowed_schema.is_some() && !in_transaction && !s.transaction_control && !s.multiple;
+    let saved_path = if allowed_schema.is_some() && in_transaction {
+        current_search_path(&mut live.conn).await
+    } else {
+        None
+    };
     let savepoint = if in_transaction && !s.transaction_control && !s.multiple {
         if request.aux {
             Some("_pharos_aux")
@@ -875,13 +888,25 @@ async fn run_rows(live: &mut LiveSession, request: &SessionRunRequest, limit: u3
     } else {
         None
     };
-    if let Some(name) = savepoint {
+    if wrap_txn {
+        exec(&mut live.conn, "BEGIN").await.map_err(ReadError::Sql)?;
+    } else if let Some(name) = savepoint {
         exec(&mut live.conn, &format!("SAVEPOINT {}", name)).await.map_err(ReadError::Sql)?;
+    }
+    if let Some(allowed) = allowed_schema {
+        if let Err(e) = apply_strict_schema_and_check(&mut live.conn, sql, allowed).await {
+            if wrap_txn {
+                let _ = exec(&mut live.conn, "ROLLBACK").await;
+            } else if let Some(name) = savepoint {
+                let _ = exec(&mut live.conn, &format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}")).await;
+            }
+            return Err(ReadError::Sql(e));
+        }
     }
 
     let mut stopped_in_cursor = false;
     let mut result = if s.cursorable && !s.multiple && live.txn != TxnState::Failed {
-        match read_through_cursor(live, sql, limit, in_transaction, cancel, until, state, connection_id).await {
+        match read_through_cursor(live, sql, limit, in_transaction || wrap_txn, cancel, until, state, connection_id).await {
             Ok(Some(v)) => Ok(v),
             Ok(None) => read_all(&mut live.conn, sql, limit as usize + 1, cancel, until, 0).await,
             Err(e) => {
@@ -898,15 +923,29 @@ async fn run_rows(live: &mut LiveSession, request: &SessionRunRequest, limit: u3
             result = Err(ReadError::Lost("The statement would not stop; the connection was closed".to_string()));
         }
     }
-    if let Some(name) = savepoint {
+    if wrap_txn && !matches!(result, Err(ReadError::Lost(_))) {
+        if result.is_ok() {
+            if let Err(e) = exec(&mut live.conn, "COMMIT").await {
+                result = Err(ReadError::Sql(e));
+            }
+        } else {
+            let _ = exec(&mut live.conn, "ROLLBACK").await;
+        }
+    } else if let Some(name) = savepoint {
         match &result {
             Ok(_) => {
                 let _ = exec(&mut live.conn, &format!("RELEASE SAVEPOINT {}", name)).await;
+                if let Some(path) = saved_path {
+                    restore_search_path(&mut live.conn, &path).await;
+                }
             }
             // A cancel or a timeout undoes this card only; the transaction
             // goes on. Pharos's own work never leaves it failed either.
             Err(ReadError::Stopped(_)) | Err(ReadError::Sql(_)) if request.aux || matches!(result, Err(ReadError::Stopped(_))) => {
                 let _ = exec(&mut live.conn, &format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}")).await;
+                if let Some(path) = saved_path {
+                    restore_search_path(&mut live.conn, &path).await;
+                }
             }
             // A user's SQL error leaves the transaction failed, as psql does.
             _ => {}
@@ -917,6 +956,121 @@ async fn run_rows(live: &mut LiveSession, request: &SessionRunRequest, limit: u3
 
 /// The start of every refusal of a guarded run, for the app that asked.
 pub const GUARD_REFUSAL: &str = "Pharos runs a statement for an AI app without asking the user only when it reads the database and nothing else.";
+
+/// The start of every refusal when an MCP tab is locked to a single schema.
+pub const SCHEMA_REFUSAL: &str = "Pharos restricts this tab to a single schema.";
+
+fn schema_refusal(why: &str, allowed_schema: &str) -> String {
+    format!("{SCHEMA_REFUSAL} {why} This tab is locked to schema “{allowed_schema}”.")
+}
+
+/// `SET LOCAL search_path TO "<schema>"` with NO fallback suffix.
+pub(crate) fn strict_search_path_sql(schema: &str) -> Result<String, String> {
+    let set_sql = super::query::search_path_sql(schema, "")?;
+    Ok(set_sql.replacen("SET search_path TO ", "SET LOCAL search_path TO ", 1))
+}
+
+/// Inspect a PostgreSQL `EXPLAIN (FORMAT JSON, VERBOSE)` plan tree and refuse
+/// any node that touches a relation or function outside `allowed_schema`.
+pub(crate) fn check_explain_plan_schemas(plan: &serde_json::Value, allowed_schema: &str) -> Result<(), String> {
+    match plan {
+        serde_json::Value::Array(items) => items.iter().try_for_each(|v| check_explain_plan_schemas(v, allowed_schema)),
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(sch)) = map.get("Schema") {
+                if sch != allowed_schema {
+                    if sch == "pg_catalog" || sch == "information_schema" {
+                        return Err(schema_refusal(
+                            &format!("Direct access to “{sch}” is blocked; use list_tables and describe_table instead."),
+                            allowed_schema,
+                        ));
+                    }
+                    return Err(schema_refusal(
+                        &format!("Query accesses schema “{sch}”."),
+                        allowed_schema,
+                    ));
+                }
+            }
+            map.values().try_for_each(|v| check_explain_plan_schemas(v, allowed_schema))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn strip_explain_prefix(statement: &str) -> &str {
+    let mut rest = statement.trim_start();
+    let Some(head) = rest.get(..7) else { return statement };
+    if !head.eq_ignore_ascii_case("EXPLAIN") {
+        return statement;
+    }
+    let after = &rest[7..];
+    if !after.starts_with(|c: char| c.is_whitespace() || c == '(') {
+        return statement;
+    }
+    rest = after.trim_start();
+    if let Some(a) = rest.get(..7).filter(|h| h.eq_ignore_ascii_case("ANALYZE")) {
+        let after_a = &rest[a.len()..];
+        if after_a.starts_with(|c: char| c.is_whitespace() || c == '(') {
+            rest = after_a.trim_start();
+        }
+    }
+    if rest.starts_with('(') {
+        if let Some(end) = rest.find(')') {
+            rest = rest[end + 1..].trim_start();
+        }
+    }
+    rest
+}
+
+/// Apply `SET LOCAL search_path TO "<allowed>"` (no fallback) and verify via
+/// non-executing `EXPLAIN (FORMAT JSON, VERBOSE)` that PostgreSQL's planner
+/// only resolves objects inside `allowed_schema` (catching expanded views too).
+pub(crate) async fn apply_strict_schema_and_check(
+    conn: &mut PgConnection,
+    sql: &str,
+    allowed_schema: &str,
+) -> Result<(), String> {
+    let strict_sql = strict_search_path_sql(allowed_schema)?;
+    exec(conn, &strict_sql).await?;
+    pg_check_allowed_schema(conn, sql, allowed_schema).await
+}
+
+pub(crate) async fn pg_check_allowed_schema(
+    conn: &mut PgConnection,
+    sql: &str,
+    allowed_schema: &str,
+) -> Result<(), String> {
+    let inner = strip_explain_prefix(sql).trim().trim_end_matches(';').trim();
+    if inner.is_empty() {
+        return Ok(());
+    }
+    let s = shape(inner);
+    let word = first_word(inner);
+    let plannable = s.cursorable || matches!(word.as_str(), "insert" | "update" | "delete");
+    if !plannable {
+        return Ok(());
+    }
+    let explain_sql = format!("EXPLAIN (FORMAT JSON, VERBOSE) {inner}");
+    let row = conn
+        .fetch_one(sqlx::raw_sql(&explain_sql))
+        .await
+        .map_err(|e| format_db_error(&e))?;
+    let plan: serde_json::Value = row
+        .try_get(0)
+        .map_err(|e| format_db_error(&e))?;
+    check_explain_plan_schemas(&plan, allowed_schema)
+}
+
+async fn current_search_path(conn: &mut PgConnection) -> Option<String> {
+    conn.fetch_one(sqlx::raw_sql("SHOW search_path"))
+        .await
+        .ok()
+        .and_then(|r| r.try_get::<String, _>(0).ok())
+}
+
+async fn restore_search_path(conn: &mut PgConnection, path: &str) {
+    let sql = format!("SET search_path = {}", path);
+    let _ = exec(conn, &sql).await;
+}
 
 const GUARD_ALLOW: &str = "The user can allow it in Pharos: Settings ▸ Security & Privacy ▸ AI apps that can change data. Pharos then asks them about each run.";
 
@@ -966,9 +1120,9 @@ pub(crate) fn guarded_write_message(message: String) -> String {
 /// rolling back to the savepoint restores the transaction as it was
 /// (checked on PostgreSQL 16).
 #[allow(clippy::too_many_arguments)]
-async fn run_guarded(live: &mut LiveSession, sql: &str, limit: u32, cancel: &QueryCancel,
-                     until: Option<tokio::time::Instant>, state: &AppState, connection_id: &str)
-                     -> Result<(Vec<PgRow>, usize), ReadError> {
+async fn run_guarded(live: &mut LiveSession, sql: &str, limit: u32, allowed_schema: Option<&str>,
+                     cancel: &QueryCancel, until: Option<tokio::time::Instant>, state: &AppState,
+                     connection_id: &str) -> Result<(Vec<PgRow>, usize), ReadError> {
     let s = shape(sql);
     if let Some(refusal) = guarded_refusal(sql, &s) {
         return Err(ReadError::Sql(refusal));
@@ -984,6 +1138,13 @@ async fn run_guarded(live: &mut LiveSession, sql: &str, limit: u32, cancel: &Que
     if let Err(e) = exec(&mut live.conn, open).await {
         let _ = exec(&mut live.conn, close).await;
         return Err(ReadError::Sql(format!("{GUARD_REFUSAL} This server would not start a read-only transaction: {e}")));
+    }
+
+    if let Some(allowed) = allowed_schema {
+        if let Err(e) = apply_strict_schema_and_check(&mut live.conn, sql, allowed).await {
+            let _ = exec(&mut live.conn, close).await;
+            return Err(ReadError::Sql(e));
+        }
     }
 
     let mut stopped_in_cursor = false;
@@ -1086,16 +1247,35 @@ pub async fn session_execute_statement(request: SessionRunRequest, state: &AppSt
     let outcome: Result<u64, ReadError> = {
         let live = guard.as_mut().expect("ensure_live leaves a connection");
         apply_schema(live, t.schema.as_deref(), state).await;
+        let allowed_schema = request.allowed_schema.as_deref().filter(|s| !s.is_empty());
         let s = shape(&request.sql);
-        let savepoint = live.txn == TxnState::InTransaction && !s.transaction_control && !s.multiple
+        let in_transaction = live.txn == TxnState::InTransaction;
+        let wrap_txn = allowed_schema.is_some() && !in_transaction && !s.transaction_control && !s.multiple;
+        let saved_path = if allowed_schema.is_some() && in_transaction {
+            current_search_path(&mut live.conn).await
+        } else {
+            None
+        };
+        let savepoint = in_transaction && !s.transaction_control && !s.multiple
             && live.card_savepoints < MAX_CARD_SAVEPOINTS;
         if savepoint {
             live.card_savepoints += 1;
         }
         let mut result = Ok(0);
-        if savepoint {
+        if wrap_txn {
+            if let Err(e) = exec(&mut live.conn, "BEGIN").await {
+                result = Err(ReadError::Sql(e));
+            }
+        } else if savepoint {
             if let Err(e) = exec(&mut live.conn, "SAVEPOINT _pharos_card").await {
                 result = Err(ReadError::Sql(e));
+            }
+        }
+        if result.is_ok() {
+            if let Some(allowed) = allowed_schema {
+                if let Err(e) = apply_strict_schema_and_check(&mut live.conn, &request.sql, allowed).await {
+                    result = Err(ReadError::Sql(e));
+                }
             }
         }
         if result.is_ok() {
@@ -1111,14 +1291,34 @@ pub async fn session_execute_statement(request: SessionRunRequest, state: &AppSt
                 },
             };
         }
-        if let Err(ReadError::Stopped(_)) = &result {
+        if wrap_txn && !matches!(result, Err(ReadError::Lost(_))) {
+            if let Err(ReadError::Stopped(_)) = &result {
+                if !stop_statement(&mut live.conn, state, &t.connection_id, live.backend_pid).await {
+                    result = Err(ReadError::Lost("The statement would not stop; the connection was closed".to_string()));
+                } else {
+                    let _ = exec(&mut live.conn, "ROLLBACK").await;
+                }
+            } else if result.is_ok() {
+                if let Err(e) = exec(&mut live.conn, "COMMIT").await {
+                    result = Err(ReadError::Sql(e));
+                }
+            } else {
+                let _ = exec(&mut live.conn, "ROLLBACK").await;
+            }
+        } else if let Err(ReadError::Stopped(_)) = &result {
             if !stop_statement(&mut live.conn, state, &t.connection_id, live.backend_pid).await {
                 result = Err(ReadError::Lost("The statement would not stop; the connection was closed".to_string()));
             } else if savepoint {
                 let _ = exec(&mut live.conn, "ROLLBACK TO SAVEPOINT _pharos_card; RELEASE SAVEPOINT _pharos_card").await;
+                if let Some(path) = saved_path {
+                    restore_search_path(&mut live.conn, &path).await;
+                }
             }
         } else if savepoint && result.is_ok() {
             let _ = exec(&mut live.conn, "RELEASE SAVEPOINT _pharos_card").await;
+            if let Some(path) = saved_path {
+                restore_search_path(&mut live.conn, &path).await;
+            }
         }
         result
     };
@@ -1186,6 +1386,7 @@ pub async fn session_fetch_more_rows(request: SessionFetchMoreRequest, state: &A
         source: None,
         aux: true,
         guarded: false,
+        allowed_schema: None,
     };
     run.target.query_id = request.target.query_id.clone();
     session_execute_query(run, state).await
@@ -1760,6 +1961,53 @@ mod tests {
     }
 
     #[test]
+    fn explain_plan_schemas_are_enforced() {
+        let allowed = serde_json::json!([{
+            "Plan": {
+                "Node Type": "Hash Join",
+                "Plans": [
+                    { "Node Type": "Seq Scan", "Relation Name": "orders", "Schema": "analytics" },
+                    { "Node Type": "Index Scan", "Relation Name": "items", "Schema": "analytics" }
+                ]
+            }
+        }]);
+        assert!(check_explain_plan_schemas(&allowed, "analytics").is_ok());
+
+        let cross = serde_json::json!([{
+            "Plan": {
+                "Node Type": "Seq Scan",
+                "Relation Name": "users",
+                "Schema": "public"
+            }
+        }]);
+        let err = check_explain_plan_schemas(&cross, "analytics").unwrap_err();
+        assert!(err.starts_with(SCHEMA_REFUSAL), "{err}");
+        assert!(err.contains("public"), "{err}");
+
+        let nested_view = serde_json::json!([{
+            "Plan": {
+                "Node Type": "Nested Loop",
+                "Plans": [
+                    { "Node Type": "Seq Scan", "Relation Name": "orders", "Schema": "analytics" },
+                    { "Node Type": "Subquery Scan", "Plans": [
+                        { "Node Type": "Seq Scan", "Relation Name": "secrets", "Schema": "billing" }
+                    ]}
+                ]
+            }
+        }]);
+        let err = check_explain_plan_schemas(&nested_view, "analytics").unwrap_err();
+        assert!(err.starts_with(SCHEMA_REFUSAL), "{err}");
+        assert!(err.contains("billing"), "{err}");
+
+        let catalog = serde_json::json!([{
+            "Plan": { "Node Type": "Seq Scan", "Relation Name": "pg_class", "Schema": "pg_catalog" }
+        }]);
+        let err = check_explain_plan_schemas(&catalog, "analytics").unwrap_err();
+        assert!(err.starts_with(SCHEMA_REFUSAL), "{err}");
+        assert!(err.contains("list_tables"), "{err}");
+    }
+
+    #[test]
     fn ffi_shapes() {
         let request: SessionRunRequest = serde_json::from_str(
             r#"{"sessionId":"t","connectionId":"c","schema":"public","queryId":"q","sql":"SELECT 1","limit":5}"#,
@@ -1856,7 +2104,7 @@ mod live_tab_session_tests {
     }
 
     fn card(tab: &str, sql: &str) -> SessionRunRequest {
-        SessionRunRequest { target: target(tab), sql: sql.to_string(), limit: Some(1000), source: None, aux: false, guarded: false }
+        SessionRunRequest { target: target(tab), sql: sql.to_string(), limit: Some(1000), source: None, aux: false, guarded: false, allowed_schema: None }
     }
 
     /// A card an AI app asked for, before the user allowed it to change data.

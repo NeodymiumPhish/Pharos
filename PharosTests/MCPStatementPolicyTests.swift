@@ -158,5 +158,56 @@ func runTests() {
     expect("", [], "empty input")
     expect("-- only a comment", [], "a comment alone")
 
+    // MARK: Schema restriction
+
+    func expectSchemaAllowed(_ sql: String, schema: String = "analytics", duckDB: Bool = false) {
+        if let err = MCPStatementPolicy.schemaViolation(in: sql, allowedSchema: schema, duckDB: duckDB) {
+            failures += 1
+            print("FAIL schema allowed: \(sql)\n  unexpected refusal: \(err)")
+        } else {
+            print("PASS schema allowed: \(sql)")
+        }
+    }
+
+    func expectSchemaRefused(_ sql: String, schema: String = "analytics", duckDB: Bool = false, contains needle: String? = nil) {
+        guard let err = MCPStatementPolicy.schemaViolation(in: sql, allowedSchema: schema, duckDB: duckDB) else {
+            failures += 1
+            print("FAIL schema should refuse: \(sql)")
+            return
+        }
+        if !err.hasPrefix(MCPStatementPolicy.schemaRefusal) {
+            failures += 1
+            print("FAIL schema refusal prefix missing for \(sql): \(err)")
+            return
+        }
+        if let needle, !err.contains(needle) {
+            failures += 1
+            print("FAIL schema refusal for \(sql) missing '\(needle)': \(err)")
+            return
+        }
+        print("PASS schema refused: \(sql)")
+    }
+
+    expectSchemaAllowed("SELECT o.id, o.total FROM orders o JOIN analytics.items i ON i.order_id = o.id")
+    expectSchemaAllowed("SELECT EXTRACT(YEAR FROM o.created_at) FROM orders o")
+    expectSchemaAllowed("SELECT analytics.compute_total(o.id) FROM \"analytics\".orders o")
+    expectSchemaAllowed("SELECT * FROM remote.analytics.orders", schema: "remote.analytics", duckDB: true)
+
+    expectSchemaRefused("SELECT * FROM public.users")
+    expectSchemaRefused("SELECT * FROM orders, billing.invoices")
+    expectSchemaRefused("SELECT * FROM orders JOIN \"OtherSchema\".secret USING (id)")
+    expectSchemaRefused("SELECT * FROM information_schema.tables", contains: "list_tables")
+    expectSchemaRefused("SELECT * FROM pg_catalog.pg_class", contains: "list_tables")
+    expectSchemaRefused("SELECT other_schema.leak_fn()")
+    expectSchemaRefused("SET search_path TO public")
+    expectSchemaRefused("SET LOCAL search_path = public, analytics")
+    expectSchemaRefused("SELECT set_config('search_path', 'public', false)")
+    expectSchemaRefused("USE public", duckDB: true)
+    expectSchemaRefused("INSERT INTO billing.events VALUES (1)")
+    expectSchemaRefused("CREATE TABLE IF NOT EXISTS public.evil(x INT)")
+    expectSchemaRefused("SELECT * FROM duckdb_tables()", duckDB: true, contains: "list_tables")
+    expectSchemaRefused("SHOW ALL TABLES", duckDB: true)
+    expectSchemaRefused("SELECT * FROM other_db.analytics.orders", schema: "analytics", duckDB: true)
+
     if failures == 0 { print("\nALL PASSED") } else { print("\n\(failures) FAILED"); exit(1) }
 }

@@ -158,9 +158,9 @@ private func testCatalog() {
     let tools = MCPToolCatalog.tools
     let names = tools.map(\.name)
     expect(Set(names).count == names.count, "catalog: tool names are unique")
-    let wanted = ["list_connections", "connect", "list_tabs", "list_saved_sessions", "list_workspaces", "search_history",
-                  "list_variables", "create_variable", "update_variable", "delete_variable", "open_session",
-                  "create_tab", "list_cards", "get_card", "create_card", "update_card", "run_card", "get_card_result",
+    let wanted = ["list_tabs", "list_tables", "describe_table",
+                  "list_variables", "create_variable", "update_variable", "delete_variable",
+                  "list_cards", "get_card", "create_card", "update_card", "run_card", "get_card_result",
                   "cancel_card", "save_session"]
     expect(names == wanted, "catalog: the tools, in order", "\(names)")
     for tool in tools {
@@ -177,14 +177,17 @@ private func testCatalog() {
     expect(MCPToolCatalog.tool(named: "run_card")?.destructive == true, "catalog: run_card is marked destructive")
     expect(tools.filter(\.readOnly).map(\.name).contains("get_card_result"), "catalog: reads are marked read-only")
     expect(!(MCPToolCatalog.tool(named: "create_card")?.readOnly ?? true), "catalog: create_card is not read-only")
-    expect(MCPToolCatalog.tool(named: "search_history")?.readOnly == true
-           && MCPToolCatalog.tool(named: "list_variables")?.readOnly == true, "catalog: history and variables are read-only")
-    expect(MCPToolCatalog.tool(named: "search_history")?.properties["status"]?["enum"] == ["all", "succeeded", "failed"],
-           "catalog: search_history's status is an enum of the three scopes")
-    expect(MCPToolCatalog.tool(named: "list_variables")?.required.isEmpty == true, "catalog: list_variables needs no arguments")
-    expect(MCPToolCatalog.tool(named: "create_variable")?.required == ["name", "type", "value"], "catalog: what create_variable needs")
-    expect(MCPToolCatalog.tool(named: "update_variable")?.required == ["variable_id"], "catalog: update_variable needs only the id")
-    expect(MCPToolCatalog.tool(named: "delete_variable")?.required == ["variable_id"], "catalog: delete_variable needs only the id")
+    expect(MCPToolCatalog.tool(named: "list_tables")?.readOnly == true
+           && MCPToolCatalog.tool(named: "describe_table")?.readOnly == true
+           && MCPToolCatalog.tool(named: "list_variables")?.readOnly == true, "catalog: schema discovery and variables are read-only")
+    expect(MCPToolCatalog.tool(named: "list_tables")?.required == ["tab_id"], "catalog: list_tables requires tab_id")
+    expect(MCPToolCatalog.tool(named: "describe_table")?.required == ["tab_id", "table"], "catalog: describe_table requires tab_id and table")
+    expect(MCPToolCatalog.tool(named: "create_card")?.required == ["tab_id", "sql"], "catalog: create_card requires tab_id and sql")
+    expect(MCPToolCatalog.tool(named: "create_card")?.properties["connection_id"] == nil, "catalog: create_card no longer accepts connection_id")
+    expect(MCPToolCatalog.tool(named: "list_variables")?.required == ["tab_id"], "catalog: list_variables requires tab_id")
+    expect(MCPToolCatalog.tool(named: "create_variable")?.required == ["tab_id", "name", "type", "value"], "catalog: what create_variable needs")
+    expect(MCPToolCatalog.tool(named: "update_variable")?.required == ["tab_id", "variable_id"], "catalog: update_variable needs tab_id and variable_id")
+    expect(MCPToolCatalog.tool(named: "delete_variable")?.required == ["tab_id", "variable_id"], "catalog: delete_variable needs tab_id and variable_id")
     for name in ["create_variable", "update_variable", "delete_variable"] {
         let tool = MCPToolCatalog.tool(named: name)
         expect(tool?.readOnly == false, "catalog: \(name) is not read-only")
@@ -194,8 +197,6 @@ private func testCatalog() {
            && MCPToolCatalog.tool(named: "delete_variable")?.destructive == true, "catalog: changing a variable is marked destructive")
     expect(MCPToolCatalog.tool(named: "create_variable")?.properties["type"]?["enum"]?.arrayValue?.count == 9,
            "catalog: every variable type is offered")
-    expect(MCPToolCatalog.tool(named: "create_variable")?.properties["connection_ids"]?["items"]?["type"] == "string",
-           "catalog: connection_ids is a list of strings")
     func describes(_ tool: String, _ key: String) -> String {
         MCPToolCatalog.tool(named: tool)?.properties[key]?["description"]?.stringValue ?? ""
     }

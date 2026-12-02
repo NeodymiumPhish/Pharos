@@ -440,6 +440,22 @@ void pharos_execute_guarded_query(const char *connection_id,
                                   void *context);
 
 /**
+ * Execute a query for an MCP client locked to `allowed_schema`.
+ */
+
+void pharos_execute_scoped_query(const char *connection_id,
+                                 const char *sql,
+                                 const char *query_id,
+                                 int32_t limit,
+                                 const char *schema,
+                                 const char *source,
+                                 bool guarded,
+                                 const char *allowed_schema,
+                                 AsyncCallback callback,
+                                 BlockCallback block_callback,
+                                 void *context);
+
+/**
  * Execute a statement (INSERT/UPDATE/DELETE). Returns JSON ExecuteResult via callback.
  * `query_id` (nullable) makes it cancellable through `pharos_cancel_query`.
  */
@@ -450,6 +466,18 @@ void pharos_execute_statement(const char *connection_id,
                               const char *schema,
                               AsyncCallback callback,
                               void *context);
+
+/**
+ * Execute a statement for an MCP client locked to `allowed_schema`.
+ */
+
+void pharos_execute_scoped_statement(const char *connection_id,
+                                     const char *sql,
+                                     const char *query_id,
+                                     const char *schema,
+                                     const char *allowed_schema,
+                                     AsyncCallback callback,
+                                     void *context);
 
 /**
  * Fetch more rows. Returns JSON QueryResult via callback.

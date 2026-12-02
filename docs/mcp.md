@@ -20,20 +20,21 @@ nav_order: 24
 
 Pharos has a built-in [Model Context Protocol](https://modelcontextprotocol.io) (MCP)
 server. An AI app on the same Mac that speaks MCP, such as Claude desktop or LM
-Studio, can then work with your query cards:
+Studio, can work with **only the open query tabs that you explicitly share with it**:
 
-- list your connections, your open tabs, your saved Sessions and your recent workspaces
-- search your query history, and list your query variables
-- open a saved Session or a workspace in a tab
-- add a query card to a tab, and change its SQL, name or notes
+- list the open tabs you shared with that app
+- list tables and describe columns within each shared tab's allowed schema
+- list and manage query variables available to a shared tab
+- add a query card to a shared tab, and change its SQL, name or notes
 - run a card, and read its status and its rows, a page at a time
-- save a tab as a saved Session
+- save a shared tab as a saved Session
 
 Everything the app does happens in your Pharos window. A card it adds appears in
 the tab's card stack, a run shows its progress and its results as usual, and a
 short notice in the window names the app, for example "Claude added a card".
 
-The server is **off** until you turn it on.
+The server is **off** until you turn it on, and every query tab is unshared until
+you grant access to specific AI apps in that tab's toolbar.
 
 ---
 
@@ -41,23 +42,23 @@ The server is **off** until you turn it on.
 
 1. Open **Settings ▸ Security & Privacy**.
 2. Turn on **Allow AI apps to use Pharos**. The caption under it shows which apps
-   are connected and how many connections you share.
+   are connected and how many tabs you share.
 3. Click **Copy** beside **Configuration for your AI app**, and add Pharos to the
    app (see [Adding Pharos to an AI app](#adding-pharos-to-an-ai-app)).
 4. Use Pharos once from the app. Pharos refuses the first tool call, adds the
    app to the **AI apps** list in **Settings ▸ Security & Privacy**, and shows a
    notice that opens the list. Choose **Local** or **Cloud** for the app (see
    [Local and cloud AI apps](#local-and-cloud-ai-apps)).
-5. Choose the connections that AI apps can use. Open **File ▸ Manage
-   Connections…**, select a connection, and choose **Local AI apps only** or
-   **All approved AI apps** for **AI apps** in its **AI Apps (MCP)** section.
-   Every connection is **Off** until you choose (see
-   [Which connections AI apps can use](#which-connections-ai-apps-can-use)).
-6. Choose the query variables that AI apps can use. Open the **Variable
-   Manager**, select a variable, and choose **Local AI apps only** or **All
-   approved AI apps** for **AI apps**. Every variable is **Off** until you
-   choose (see [Which variables AI apps can use](#which-variables-ai-apps-can-use)).
-7. If you want, choose which apps can change data (**AI apps that can change
+5. In the query tab you want to share, choose its database **Connection** and
+   **Schema** in the context row, then click the **AI Apps (MCP)** button
+   (sparkles icon) in the query editor bar.
+6. Keep **Limit MCP access to this tab's database & schema** checked if you want
+   the app locked strictly to that single schema, and check the approved AI
+   app(s) you want to grant access to this tab.
+7. Choose the query variables that AI apps can use in the **Variable Manager**
+   (**Local AI apps only** or **All approved AI apps**; every variable is
+   **Off** until you choose).
+8. If you want, choose which apps can change data (**AI apps that can change
    data**) and which can read the values of the variables that you share
    (**AI apps that can read variable values**). Both are **No AI apps** until
    you choose.
@@ -172,18 +173,15 @@ Privacy ▸ AI apps**:
 | **Not approved** | The app has used Pharos, and you have not chosen a level yet. Every tool call is refused. A new app always starts here. |
 | **Blocked** | Every tool call is refused. |
 
-Four settings use these levels. Each one is **Off** (or **No AI apps**) until
-you choose **Local AI apps only** or **All approved AI apps**:
+Three settings in **Settings ▸ Security & Privacy** use these levels (**Off**
+or **No AI apps** until you choose):
 
-- each connection's **AI apps** choice, in the Connections Manager
 - each query variable's **AI apps** choice, in the Variable Manager
-- **AI apps that can change data**
-- **AI apps that can read variable values**
+- **AI apps that can change data** (and **without asking**)
+- **AI apps that can read variable values** (and **change variables without asking**)
 
-For example, you can share a production database with LM Studio only, share a
-development database with both apps, keep a variable that holds a token away
-from both, and let only LM Studio read the values of the variables that you do
-share.
+Which tabs and schemas an app can use is controlled **per tab** and **per app**
+in the query editor toolbar (see [Sharing a tab and locking its schema](#sharing-a-tab-and-locking-its-schema)).
 
 **How Pharos tells the apps apart.** An app can send any name it wants to an MCP
 server, so Pharos does not use that name. When an app starts `Pharos --mcp`,
@@ -222,35 +220,31 @@ tools. Give an app **Local** only if its chats do not also have such tools.
 
 ---
 
-## Which connections AI apps can use
+## Sharing a tab and locking its schema
 
-Each connection has an **AI apps** choice in its **AI Apps (MCP)** section of
-the Connections Manager: **Off**, **Local AI apps only**, or **All approved AI
-apps**. It is **Off** for every connection, including connections that you
-saved before this setting existed.
+Approved AI apps have no carte-blanche access to your connections, saved
+Sessions, workspaces, or query history. An app can see and act on **only** the
+open query tabs where you have checked that app in the **AI Apps (MCP)** button
+in the query editor toolbar.
 
-For a connection that an app cannot use, the app cannot:
-
-- see the connection in `list_connections`, connect to it, or open a tab on it
-- see or use a tab that is on that connection
-- see or use a tab that holds a card that ran on that connection, even if the
-  tab now uses another connection
-- see or open a workspace in which any query ran on that connection
-- see or open a saved Session that was saved on that connection, or that holds
-  a card that ran on it. A Session saved with no connection is also not shared.
-- find the connection's queries with `search_history`
-- see or use a query variable that is linked only to that connection. A
-  variable that is linked to several connections shows only the shared ones.
-
-A tab or a Session that an app cannot use looks the same to the app as one that
-does not exist. If you change a connection's choice, or an app's level, the next
-tool call follows the change. This applies to work that the app did before the
-change.
-
-{: .note }
-Pharos records the connection of each run. A card that ran in an older version
-of Pharos does not have this record. Pharos then uses the connection of the
-card's tab or Session. A tab with no connection is never shared.
+- **Per-client checkboxes**: You can grant one tab to Claude and a different tab
+  to LM Studio. Unshared tabs appear to an app as if they do not exist.
+- **Limit MCP access to this tab's database & schema** (on by default): When
+  the tab has a specific schema selected (not **All Schemas**), Pharos forcibly
+  restricts all MCP queries and metadata inspection (`list_tables` and
+  `describe_table`) on that tab to that single schema:
+  - Cross-schema table/function references (e.g. `other_schema.table`),
+    `SET search_path`, `USE`, and direct reads of `pg_catalog`,
+    `information_schema`, or DuckDB catalog functions are refused.
+  - PostgreSQL runs check the planner via `EXPLAIN (FORMAT JSON, VERBOSE)`
+    inside `SET LOCAL search_path TO "<schema>"` (with no `public` fallback),
+    so views that read from another schema are also refused.
+  - DuckDB runs parse the statement and check every table and view recursively
+    with `SET search_path = '<schema>'` (with no `main` fallback).
+- **Automatic revocation on change**: Switching a shared tab's database
+  connection or schema automatically turns off MCP access for that tab so an app
+  cannot silently gain access to a different database or schema.
+- **Duplicating a tab**: Duplicating a tab starts with MCP access turned off.
 
 ---
 
@@ -422,25 +416,20 @@ app's connection at once and removes the socket.
 
 | Tool | What it does |
 |---|---|
-| `list_connections` | Lists the connections that the app can use: id, name, engine, database, default schema, and whether Pharos is connected. |
-| `connect` | Connects to a saved connection and waits for the result. |
-| `list_tabs` | Lists the open query tabs in every window, with the connection, the bound Session and the card count. |
-| `list_saved_sessions` | Lists the saved Sessions in the library. You can filter by name or folder. |
-| `list_workspaces` | Lists recent Results History workspaces, newest first. |
-| `search_history` | Searches past runs, newest first, by words in their SQL (full-text), connection and status (`all`, `succeeded`, `failed`). Returns each run's SQL, time, duration, and row count or error. Pages with `offset` and `next_offset`. |
-| `list_variables` | Lists the query variables that you share with the app, or those of them that a tab on one connection can use: id, name, type, global or linked. Values only to the apps that you allow. |
-| `create_variable` | Defines a new variable: name, type, value, and optionally the connections it's linked to. It is shared at the app's own level. You confirm it in Pharos. |
-| `update_variable` | Changes a variable's name, type, value or connections. You confirm it in Pharos. A rename doesn't rewrite the cards that use the old name. |
+| `list_tabs` | Lists only the open query tabs that you explicitly shared with this app, with connection, engine, database, schema, whether the tab is locked to that schema, and card count. |
+| `list_tables` | Lists tables and views in a shared tab's allowed schema (or across the tab's connection if schema restriction is off / All Schemas). |
+| `describe_table` | Returns columns (name, type, nullability, default, primary key) for a table or view in a shared tab's allowed schema. |
+| `list_variables` | Lists the query variables that you share with the app for a shared tab (`tab_id`): id, name, type, global or linked. Values only to the apps that you allow. |
+| `create_variable` | Defines a new variable linked to a shared tab's connection: name, type, value. It is shared at the app's own level. You confirm it in Pharos. |
+| `update_variable` | Changes a variable's name, type or value. You confirm it in Pharos. A rename doesn't rewrite the cards that use the old name. |
 | `delete_variable` | Deletes a variable. You confirm it in Pharos. |
-| `open_session` | Opens a saved Session (with its saved results) or a workspace in a tab. Nothing runs. |
-| `create_tab` | Opens a new, empty tab on a connection. |
 | `list_cards` / `get_card` | Gives each card's id, name, version, lock, SQL, notes, and status: `never_run`, `queued`, `running`, `awaiting_confirmation`, `succeeded` or `failed`. Also gives the last run's row count or error. |
-| `create_card` | Adds a card to a tab (`tab_id`), or to a new tab on a connection (`connection_id`). The card does not run. |
+| `create_card` | Adds a card to a shared tab (`tab_id`). The card does not run. |
 | `update_card` | Changes a card's SQL, name or notes. |
-| `run_card` | Runs a card and waits for it, 30 seconds by default. Returns the status and the first rows. |
+| `run_card` | Runs a card and waits for it, 30 seconds by default. Enforces the tab's schema lock when enabled. Returns the status and the first rows. |
 | `get_card_result` | Returns a page of a card's rows: columns with their types, then rows as text or `null`. Includes `next_offset`. |
 | `cancel_card` | Removes a queued card from the queue, or cancels a running card on the server. |
-| `save_session` | Saves the tab in place if it is bound to a Session or a `.sql` file. Otherwise, creates a new Session with the name you give. |
+| `save_session` | Saves the shared tab in place if it is bound to a Session or a `.sql` file. Otherwise, creates a new Session with the name you give. |
 
 Cards from an AI app follow the same rules as your own cards (see
 [Query Editor](query-editor.md)):
@@ -475,12 +464,12 @@ If an AI app drafts a `.sql` script instead of using these tools, give it the
 | Every tool call says that Pharos is not running, or that its MCP server is off | Open Pharos, and turn on **Settings ▸ Security & Privacy ▸ Allow AI apps to use Pharos**. |
 | Every tool call says that you have not approved the app | Choose **Local** or **Cloud** for the app in **Settings ▸ Security & Privacy ▸ AI apps**. |
 | Every tool call says that Pharos cannot tell which app started it | `Pharos --mcp` was started from Terminal or another Apple program. Start it from the AI app. |
-| `list_connections` is empty, or a tab or Session is "not found" | The connection is not shared with this app. In **File ▸ Manage Connections…**, choose **All approved AI apps** for it, or **Local AI apps only** if the app is **Local**. |
+| `list_tabs` is empty, or a tab is "not found" | The tab has not been shared with this app. Click the **AI Apps (MCP)** button in that tab's query editor bar and check the app. |
 | The caption says "The server could not start" | Another copy of Pharos with the same bundle identifier already has the socket. Quit the other copy. |
 | `list_variables` is empty, or `run_card` says that a variable is not defined or not shared | The variable's **AI apps** choice does not include this app. In the **Variable Manager**, choose **All approved AI apps** for it, or **Local AI apps only** if the app is **Local**. |
 | A card shows `withheld`, with no rows | Its last run used a variable that this app cannot use, or one that you deleted or renamed since. Share the variable, or run the card again without it. |
 | `run_card` returns `awaiting_confirmation` | Pharos is waiting for you to answer the confirmation sheet in its window. |
-| `run_card` says that the tab has no connection | Create the card with `connection_id`, or choose a connection for the tab in Pharos. |
+| `run_card` says that the tab has no connection | Choose a database connection for the tab in Pharos. |
 | Claude says that the Pharos extension could not start | Pharos is not installed, or Spotlight can't find it. Install it in `/Applications`, and restart Claude. |
 | Claude does not list Pharos | Look at the `mcp-server-pharos.log` file in `~/Library/Logs/Claude`. Make sure that the `command` path goes to the `Pharos` file inside the app. |
 
