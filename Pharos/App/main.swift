@@ -9,7 +9,7 @@ if CommandLine.arguments.dropFirst().contains("--mcp") {
 
 CrashLogger.install()
 
-let app = NSApplication.shared
+let app = PharosApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

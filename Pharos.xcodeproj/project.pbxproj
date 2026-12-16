@@ -170,6 +170,7 @@
 		534CFEF37FE4D8027C4E016E /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E1A79C0687366CE6000F5A3 /* Workspace.swift */; };
 		536BAD4DFD936AD74404D0DD /* ChartConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C25DF8F9813C90CA3567012 /* ChartConfig.swift */; };
 		53756D84E332E30247401A98 /* GeneratedContentLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF4CAE487D00DB3B88F1E892 /* GeneratedContentLabel.swift */; };
+		53FD80AD9D2CB8E6DA8FF0D0 /* PharosApplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = 237D6E9691229960298843C4 /* PharosApplication.swift */; };
 		541543BE8918A6AF027E43E0 /* PharosShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0DD2ABCAE10F6309B29D130 /* PharosShortcuts.swift */; };
 		54968E08F0822DE3A8895805 /* DisplayEscape.swift in Sources */ = {isa = PBXBuildFile; fileRef = 935531ED5C0B433C3B74D1A8 /* DisplayEscape.swift */; };
 		54C67A0F06AA5DDDD791149B /* ResultsGridVC+QuickLook.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2069E50C5D00C3A8B10A8347 /* ResultsGridVC+QuickLook.swift */; };
@@ -552,6 +553,7 @@
 		22235FED412A763052DA524B /* NavigatorSettingsPaneVC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigatorSettingsPaneVC.swift; sourceTree = "<group>"; };
 		22C9B224684828CF1DD8E3EE /* CardFindBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CardFindBar.swift; sourceTree = "<group>"; };
 		233C6A90A27F4B31ABD3A76B /* QueryVariable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueryVariable.swift; sourceTree = "<group>"; };
+		237D6E9691229960298843C4 /* PharosApplication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PharosApplication.swift; sourceTree = "<group>"; };
 		239C9CB1AAB054FEBD876B82 /* DuckDBCloudSecretsEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuckDBCloudSecretsEditor.swift; sourceTree = "<group>"; };
 		23CD5E263E67F8E1EDA634CE /* TimeZoneChoices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimeZoneChoices.swift; sourceTree = "<group>"; };
 		24970168104D1359837B89EF /* TaggedRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaggedRowView.swift; sourceTree = "<group>"; };
@@ -1216,6 +1218,7 @@
 				874C10B1FEE9C3D53F383E29 /* InMemoryDatabases.swift */,
 				C9154BC81016709ADD201F2C /* main.swift */,
 				C061E832235866E86FB1BD81 /* MainMenu.swift */,
+				237D6E9691229960298843C4 /* PharosApplication.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -1957,6 +1960,7 @@
 				40EAB0C81916303F6FFF742A /* PasswordPromptSheet.swift in Sources */,
 				4918202983DF92FB8533CF90 /* PendingCellEdits.swift in Sources */,
 				F18E0DA8C46408A22F7149ED /* PendingEditsBar.swift in Sources */,
+				53FD80AD9D2CB8E6DA8FF0D0 /* PharosApplication.swift in Sources */,
 				13667FF5C501FBADBE03477A /* PharosCore+AppData.swift in Sources */,
 				3C08561F398C70E3EEDBA08B /* PharosCore+Cards.swift in Sources */,
 				1A6C6385B521B72E26B7965F /* PharosCore+Connection.swift in Sources */,

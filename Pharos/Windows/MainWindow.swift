@@ -9,6 +9,32 @@ import AppKit
 /// `menu(for:)`, "Rename Tab…" goes on top (`TabBarMenu`), and the menu is shown
 /// as AppKit would have shown it. Any other click goes on to `super`.
 final class MainWindow: NSWindow {
+    static let titleDidChangeNotification = Notification.Name("PharosMainWindowTitleDidChange")
+    static let didOrderFrontNotification = Notification.Name("PharosMainWindowDidOrderFront")
+
+    override var title: String {
+        didSet {
+            if title != oldValue {
+                NotificationCenter.default.post(name: Self.titleDidChangeNotification, object: self)
+            }
+        }
+    }
+
+    override var subtitle: String {
+        didSet {
+            if subtitle != oldValue {
+                NotificationCenter.default.post(name: Self.titleDidChangeNotification, object: self)
+            }
+        }
+    }
+
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        super.order(place, relativeTo: otherWin)
+        if place != .out {
+            NotificationCenter.default.post(name: Self.didOrderFrontNotification, object: self)
+        }
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if let (menu, view) = TabBarMenu.menu(for: event, in: self) {
             NSMenu.popUpContextMenu(menu, with: event, for: view)
