@@ -1,8 +1,8 @@
 {
   "fill" : {
     "linear-gradient" : [
-      "display-p3:0.18353,0.55838,0.85621,1.00000",
-      "display-p3:0.00000,0.01118,0.53878,1.00000"
+      "srgb:0.00784,0.11373,0.30980,1.00000",
+      "srgb:0.01569,0.20000,0.38824,1.00000"
     ]
   },
   "groups" : [
@@ -10,33 +10,24 @@
       "layers" : [
         {
           "blend-mode" : "normal",
-          "glass" : true,
+          "glass" : false,
           "hidden" : false,
-          "image-name" : "Frosted Glass Lighthouse Beam.png",
-          "name" : "Frosted Glass Lighthouse Beam",
+          "image-name" : "AppIcon.png",
+          "name" : "AppIcon",
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
               0,
-              84
+              0
             ]
           }
         }
-      ],
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.5
-      },
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.3
-      }
+      ]
     }
   ],
   "supported-platforms" : {
-    "circles" : [
-      "watchOS"
-    ],
-    "squares" : "shared"
+    "squares" : [
+      "macOS"
+    ]
   }
 }
