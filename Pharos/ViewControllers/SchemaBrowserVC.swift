@@ -95,13 +95,12 @@ class SchemaBrowserVC: NSViewController {
         // the row height the user picked in System Settings > Appearance >
         // Sidebar icon size, instead of a height this app invented.
         outlineView.style = .sourceList
-        // `.default` asks AppKit for that standard height. It is still a FIXED
-        // height — the variable-height delegate (`heightOfRowByItem`) is what
-        // costs: it is queried for every row on reload, and on a connection
-        // with 18k+ tables that single query was a ~2-second main-thread block.
-        // The rows are one line each now (see SchemaTreeCellView), so nothing
-        // needs a custom height any more.
+        // `.default` asks AppKit for the system source-list height. With
+        // `usesAutomaticRowHeights = false` and an O(1) `heightOfRowByItem`
+        // delegate (only rows with an active table job expand to two lines),
+        // reload stays fast on 20k-row schemas instead of measuring cells.
         outlineView.rowSizeStyle = .default
+        outlineView.usesAutomaticRowHeights = false
         // Off, so the one column stays exactly as wide as the sidebar. On, the
         // outline widens the column by an indentation level when a row is
         // expanded, leaving the outline wider than its clip view; it then no
@@ -683,31 +682,65 @@ class SchemaBrowserVC: NSViewController {
     /// node belongs to a cached, off-screen tree).
     private func findTableNode(connectionId: String, schema: String, table: String) -> SchemaTreeNode? {
         guard self.connectionId == connectionId else { return nil }
-        guard let schemaNode = unfilteredRootNodes.first(where: { $0.schemaName == schema }) else { return nil }
-        return schemaNode.children.first(where: { $0.tableName == table })
+        return findTableNode(in: unfilteredRootNodes, schema: schema, table: table)
+    }
+
+    /// Recursively locate a `.table`, `.view`, or `.partition` node matching
+    /// `schema` and `table`. Avoids matching `.column`/`.partitionGroup` nodes
+    /// whose `tableName` helper walks up to their parent.
+    private func findTableNode(in nodes: [SchemaTreeNode], schema: String, table: String) -> SchemaTreeNode? {
+        for node in nodes {
+            switch node.kind {
+            case .schema:
+                if node.schemaName == schema,
+                   let match = findTableNode(in: node.children, schema: schema, table: table) {
+                    return match
+                }
+            case .table(let info), .view(let info), .partition(let info):
+                if info.name == table, node.schemaName == schema {
+                    return node
+                }
+                if let match = findTableNode(in: node.children, schema: schema, table: table) {
+                    return match
+                }
+            case .partitionGroup:
+                if let match = findTableNode(in: node.children, schema: schema, table: table) {
+                    return match
+                }
+            case .column, .loading:
+                break
+            }
+        }
+        return nil
     }
 
     /// Reload the row that currently displays the same table as `unfilteredNode`.
     /// The displayed `rootNodes` may be filtered copies, so match by schema + table name.
     private func reloadDisplayNode(matching unfilteredNode: SchemaTreeNode) {
         guard let schemaName = unfilteredNode.schemaName,
-              let tableName = unfilteredNode.tableName else { return }
+              let tableName = unfilteredNode.tableName,
+              let displayed = findTableNode(in: rootNodes, schema: schemaName, table: tableName)
+        else { return }
 
-        // Walk the displayed tree to find the matching node.
-        let candidates: [SchemaTreeNode]
-        if activeSchemaFilter != nil {
-            // Tables are root-level when a schema is selected.
-            candidates = rootNodes
-        } else {
-            candidates = rootNodes.flatMap { $0.children }
-        }
-        guard let displayed = candidates.first(where: {
-            $0.schemaName == schemaName && $0.tableName == tableName
-        }) else { return }
-
-        // Mirror import state onto the displayed (possibly filtered) copy.
+        // Mirror import/job state onto the displayed (possibly filtered) copy.
         displayed.importingRowCount = unfilteredNode.importingRowCount
+        displayed.job = unfilteredNode.job
+        displayed.jobCancellable = unfilteredNode.jobCancellable
+
+        let row = outlineView.row(forItem: displayed)
+        let targetHeight = SchemaTreeCellView.rowHeight(base: outlineView.rowHeight, hasJob: displayed.hasRunningJob)
+        let needsHeightChange = row >= 0 && abs(outlineView.rect(ofRow: row).height - targetHeight) > 0.5
+
+        if needsHeightChange && displayed.hasRunningJob {
+            outlineView.noteHeightOfRows(withIndexesChanged: IndexSet(integer: row))
+        }
         outlineView.reloadItem(displayed)
+        if needsHeightChange && !displayed.hasRunningJob {
+            let updatedRow = outlineView.row(forItem: displayed)
+            if updatedRow >= 0 {
+                outlineView.noteHeightOfRows(withIndexesChanged: IndexSet(integer: updatedRow))
+            }
+        }
     }
 
     // MARK: - Filter API (called by SidebarViewController)
@@ -884,6 +917,10 @@ class SchemaBrowserVC: NSViewController {
             if !titleMatches && matchingChildren.isEmpty && partitionMatches == 0 { return nil }
             let filtered = SchemaTreeNode(node.kind, parent: node.parent)
             filtered.isLoaded = node.isLoaded
+            filtered.hasRowCount = node.hasRowCount
+            filtered.importingRowCount = node.importingRowCount
+            filtered.job = node.job
+            filtered.jobCancellable = node.jobCancellable
             filtered.knownPartitionNames = node.knownPartitionNames
             filtered.partitionMatchCount = titleMatches ? 0 : partitionMatches
             if titleMatches {

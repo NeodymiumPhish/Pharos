@@ -16,6 +16,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 swiftc -o /tmp/schema-cell-one-line-tests \
+  Pharos/ViewControllers/SchemaBrowser/SchemaDataSource.swift \
   Pharos/Views/SchemaTreeCellView.swift \
   Pharos/Models/SchemaTreeNode.swift \
   Pharos/Models/Schema.swift \
@@ -25,6 +26,7 @@ swiftc -o /tmp/schema-cell-one-line-tests \
   Pharos/Utilities/SQLTypeName.swift \
   Pharos/Models/ColumnTypeIcon.swift \
   Pharos/Core/DisplayEscape.swift \
+  Pharos/Core/DataFiles.swift \
   Pharos/Views/EmptyStateView.swift \
   PharosTests/SchemaCellOneLineTests.swift \
   PharosTests/main.swift

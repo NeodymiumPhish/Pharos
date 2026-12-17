@@ -23,6 +23,12 @@ class SchemaTreeNode: NSObject {
     /// Live row count while an import or an export runs on this table. nil
     /// when no job runs.
     var importingRowCount: Int64?
+    /// Whether a table job (import, export, clone) is running on this node.
+    /// Queried by `outlineView(_:heightOfRowByItem:)`, so keep it an O(1)
+    /// stored-property check with no string formatting.
+    var hasRunningJob: Bool {
+        importingRowCount != nil
+    }
     /// What the running job is (D9); nil with `importingRowCount`.
     var job: TableJobKind?
     /// The job can be stopped (a DuckDB job with a query id): the row shows
@@ -102,17 +108,6 @@ class SchemaTreeNode: NSObject {
                 if let count = info.partitionCount { parts.append("\(count) partitions") }
                 if partitionMatchCount > 0 { parts.append("\(partitionMatchCount) matching") }
                 return parts.isEmpty ? " " : parts.joined(separator: " \u{00B7} ")
-            }
-            // While importing, always show a subtitle (so the import suffix has somewhere to attach).
-            if importingRowCount != nil {
-                switch kind {
-                case .table(let info), .view(let info):
-                    if let count = info.rowCountEstimate {
-                        return formatCount(count)
-                    }
-                    return "0 rows"
-                default: return ""
-                }
             }
             // The bare " " sentinel means "reserve the subtitle line, draw nothing".
             // It must NOT be escaped: DisplayEscape.escaped(" ") is "<U+0020>",
@@ -196,15 +191,13 @@ class SchemaTreeNode: NSObject {
         return nil
     }
 
-    /// The suffix shown next to the subtitle while a job runs: "Importing:
-    /// 1,151,448", "Importing: casting rows…", "Exporting: 12,000 rows", or
-    /// "Exporting…" for a Parquet export (no row count until it ends). nil
-    /// when no job runs.
+    /// Progress text shown on a second line below the table name while a job
+    /// runs: "Importing: 1,151,448", "Importing: casting rows…", "Exporting:
+    /// 12,000 rows", "Exporting…" for a Parquet export (no row count until it
+    /// ends), or "Cloning…". nil when no job runs.
     var importingSubtitle: String? {
         guard let count = importingRowCount else { return nil }
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        let formatted = formatter.string(from: NSNumber(value: count)) ?? "\(count)"
+        let formatted = Self.decimalFormatter.string(from: NSNumber(value: count)) ?? "\(count)"
         switch job ?? .importing {
         case .importing: return "Importing: \(formatted)"
         case .casting: return String(localized: "Importing: casting rows…")

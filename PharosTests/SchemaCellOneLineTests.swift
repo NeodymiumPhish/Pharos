@@ -180,26 +180,199 @@ func runTests() {
     expectTrue(tableCell.toolTip == nil, "prepareForReuse clears the tooltip")
     expectTrue(tableCell.badgeLabelForTesting.isHidden, "prepareForReuse clears the pill")
 
-    // --- D9: a running job's caption, and its stop button ---
+    // --- D9: a running job's second-line progress, and its stop button ---
+    for baseHeight in [CGFloat(24), 28, 32, 40] {
+        let jobNode = makeTableNode(name: "flows_raw", rows: 2_800_000, bytes: nil)
+        jobNode.importingRowCount = 1_080_000
+        jobNode.job = .exporting
+        jobNode.jobCancellable = true
+
+        let jobHeight = SchemaTreeCellView.rowHeight(base: baseHeight, hasJob: true)
+        expectTrue(jobHeight > baseHeight + 10,
+                   "base=\(Int(baseHeight)): running job row grows to hold second line (\(jobHeight) vs \(baseHeight))")
+
+        let jobCell = SchemaTreeCellView(identifier: NSUserInterfaceItemIdentifier("cell"))
+        jobCell.configure(node: jobNode)
+        layout(jobCell, width: sidebarWidth, height: jobHeight)
+
+        let name = jobCell.nameLabelForTesting
+        let caption = jobCell.captionLabelForTesting
+        let job = jobCell.jobStatusLabelForTesting
+        let stop = jobCell.stopButtonForTesting
+
+        expectEqual(caption.stringValue, "2.8M rows",
+                    "base=\(Int(baseHeight)): Line 1 caption keeps only the row count")
+        expectEqual(job.stringValue, "Exporting: 1,080,000 rows",
+                    "base=\(Int(baseHeight)): Line 2 shows full export progress")
+        expectTrue(!job.isHidden, "base=\(Int(baseHeight)): job status label is visible")
+        expectTrue(placed(job).maxY <= placed(name).minY + 0.5,
+                   "base=\(Int(baseHeight)): job status sits below table name — job=\(placed(job)) name=\(placed(name))")
+        expectTrue(abs(placed(job).minX - placed(name).minX) <= 0.5,
+                   "base=\(Int(baseHeight)): job status aligns with table name leading edge")
+        expectTrue(placed(name).minY >= -0.5 && placed(name).maxY <= jobHeight + 0.5,
+                   "base=\(Int(baseHeight)): table name fits inside expanded row — \(placed(name)) in \(jobHeight)")
+        expectTrue(placed(job).minY >= -0.5 && placed(job).maxY <= jobHeight + 0.5,
+                   "base=\(Int(baseHeight)): job status fits inside expanded row without clipping — \(placed(job)) in \(jobHeight)")
+        expectTrue(placed(job).height <= 16.0,
+                   "base=\(Int(baseHeight)): job status stays on one line — h=\(placed(job).height)")
+        expectTrue(!isTruncated(job),
+                   "base=\(Int(baseHeight)): export progress is not truncated at 240 pt (\(placed(job).width) of \(intrinsicWidth(job)))")
+        expectTrue(!stop.isHidden, "base=\(Int(baseHeight)): stoppable job shows the stop button")
+        expectTrue(placed(caption).maxX <= placed(stop).minX + 0.5,
+                   "base=\(Int(baseHeight)): caption stops before the stop button")
+        expectTrue(placed(job).maxX <= placed(stop).minX + 0.5,
+                   "base=\(Int(baseHeight)): job status stops before the stop button")
+    }
+
     let jobNode = makeTableNode(name: "events", rows: 10, bytes: nil)
     jobNode.importingRowCount = 12_000
     jobNode.job = .exporting
     jobNode.jobCancellable = true
     let jobCell = SchemaTreeCellView(identifier: NSUserInterfaceItemIdentifier("cell"))
     jobCell.configure(node: jobNode)
-    layout(jobCell, width: sidebarWidth, height: 28)
+    layout(jobCell, width: sidebarWidth, height: SchemaTreeCellView.rowHeight(base: 28, hasJob: true))
     expectTrue(jobNode.importingSubtitle == "Exporting: 12,000 rows", "an export says its row count")
-    expectTrue(!jobCell.stopButtonForTesting.isHidden, "a stoppable job shows the stop button")
     expectTrue(jobCell.stopButtonForTesting.accessibilityLabel() == "Cancel Export", "the stop button says what it stops")
-    expectTrue(placed(jobCell.captionLabelForTesting).maxX <= placed(jobCell.stopButtonForTesting).minX + 0.5,
-               "the caption stops before the stop button")
     jobNode.job = .casting
     expectTrue(jobNode.importingSubtitle == "Importing: casting rows…", "the import's last phase says so")
     jobNode.job = .exportingWhole
     expectTrue(jobNode.importingSubtitle == "Exporting…", "a Parquet export has no count")
     jobNode.jobCancellable = false
     jobCell.configure(node: jobNode)
+    layout(jobCell, width: sidebarWidth, height: SchemaTreeCellView.rowHeight(base: 28, hasJob: true))
     expectTrue(jobCell.stopButtonForTesting.isHidden, "a job that cannot stop shows no button")
+    expectTrue(placed(jobCell.jobStatusLabelForTesting).maxX <= sidebarWidth + 0.5,
+               "non-stoppable job status fits inside the cell")
+
+    // Unanalyzed table without row count: Line 2 shows job status, Line 1 caption stays hidden.
+    let unanalyzedJobNode = makeTableNode(name: "raw_events", rows: nil, bytes: nil)
+    unanalyzedJobNode.importingRowCount = 500
+    unanalyzedJobNode.job = .exporting
+    let unanalyzedJobCell = SchemaTreeCellView(identifier: NSUserInterfaceItemIdentifier("cell"))
+    unanalyzedJobCell.configure(node: unanalyzedJobNode)
+    layout(unanalyzedJobCell, width: sidebarWidth, height: SchemaTreeCellView.rowHeight(base: 28, hasJob: true))
+    expectTrue(unanalyzedJobCell.captionLabelForTesting.isHidden,
+               "an unanalyzed table does not fabricate '0 rows' while exporting")
+    expectEqual(unanalyzedJobCell.jobStatusLabelForTesting.stringValue, "Exporting: 500 rows",
+                "an unanalyzed table still shows its export progress on Line 2")
+
+    // Clearing the job or reusing the cell restores centered 1-line layout.
+    jobNode.importingRowCount = nil
+    jobNode.job = nil
+    jobNode.jobCancellable = false
+    jobCell.configure(node: jobNode)
+    layout(jobCell, width: sidebarWidth, height: 28)
+    expectTrue(jobCell.jobStatusLabelForTesting.isHidden, "clearing the job hides the job status label")
+    expectTrue(abs(placed(jobCell.nameLabelForTesting).midY - 14.0) <= 1.0,
+               "clearing the job re-centers the table name in the 1-line row")
+    jobCell.configure(node: unanalyzedJobNode)
+    jobCell.prepareForReuse()
+    expectTrue(jobCell.jobStatusLabelForTesting.isHidden && jobCell.jobStatusLabelForTesting.stringValue.isEmpty,
+               "prepareForReuse clears the job status label")
+
+    // --- NSOutlineView + SchemaDataSource height transition integration ---
+    do {
+        let _ = NSApplication.shared
+        let schemaNode = SchemaTreeNode(.schema(SchemaInfo(name: "public", owner: nil)))
+        let flowsRawNode = makeTableNode(name: "flows_raw", rows: 2_800_000, bytes: nil)
+        flowsRawNode.isLoaded = true
+        let startTimeNode = SchemaTreeNode(.column(ColumnInfo(
+            name: "start_time", dataType: "timestamp without time zone",
+            isNullable: true, isPrimaryKey: false, ordinalPosition: 1, columnDefault: nil
+        )), parent: flowsRawNode)
+        flowsRawNode.addChild(startTimeNode)
+        let otherNode = makeTableNode(name: "flows_other", rows: 0, bytes: nil)
+        schemaNode.addChild(otherNode)
+        schemaNode.addChild(flowsRawNode)
+        schemaNode.isLoaded = true
+
+        let outline = NSOutlineView()
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Schema"))
+        col.width = 240
+        outline.addTableColumn(col)
+        outline.outlineTableColumn = col
+        outline.headerView = nil
+        outline.style = .sourceList
+        outline.rowSizeStyle = .default
+        outline.usesAutomaticRowHeights = false
+        outline.autoresizesOutlineColumn = false
+        outline.indentationPerLevel = 16
+
+        let dataSource = SchemaDataSource(outlineView: outline)
+        dataSource.rootNodes = [schemaNode]
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 240, height: 300))
+        scroll.documentView = outline
+        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 240, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = scroll
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        outline.reloadData()
+        outline.expandItem(schemaNode)
+        outline.expandItem(flowsRawNode)
+        let tableRow = outline.row(forItem: flowsRawNode)
+        outline.selectRowIndexes(IndexSet(integer: tableRow), byExtendingSelection: false)
+        outline.layoutSubtreeIfNeeded()
+
+        let baseHeight = outline.rowHeight
+        expectEqual(String(format: "%.1f", outline.rect(ofRow: tableRow).height),
+                    String(format: "%.1f", baseHeight),
+                    "outline: idle table row uses base source-list height")
+
+        // Start export job -> row expands cleanly without overlapping child column row
+        flowsRawNode.importingRowCount = 1_080_000
+        flowsRawNode.job = .exporting
+        flowsRawNode.jobCancellable = true
+        outline.noteHeightOfRows(withIndexesChanged: IndexSet(integer: tableRow))
+        outline.reloadItem(flowsRawNode)
+        outline.layoutSubtreeIfNeeded()
+
+        let expandedHeight = SchemaTreeCellView.rowHeight(base: baseHeight, hasJob: true)
+        let tableRect = outline.rect(ofRow: tableRow)
+        let colRow = outline.row(forItem: startTimeNode)
+        let childRect = outline.rect(ofRow: colRow)
+
+        expectTrue(abs(tableRect.height - expandedHeight) < 0.5 && tableRect.height > baseHeight + 10,
+                   "outline: exporting table row expands to two-line height (\(tableRect.height) vs \(expandedHeight))")
+        expectTrue(outline.isItemExpanded(flowsRawNode), "outline: exporting row remains expanded")
+        expectTrue(outline.selectedRow == tableRow, "outline: exporting row remains selected")
+        expectTrue(childRect.minY >= tableRect.maxY - 0.5,
+                   "outline: child column starts below expanded table row (\(childRect.minY) >= \(tableRect.maxY))")
+
+        if let renderedCell = outline.view(atColumn: 0, row: tableRow, makeIfNecessary: true) as? SchemaTreeCellView {
+            renderedCell.layoutSubtreeIfNeeded()
+            let jobRect = placed(renderedCell.jobStatusLabelForTesting)
+            let nameRect = placed(renderedCell.nameLabelForTesting)
+            expectTrue(!renderedCell.jobStatusLabelForTesting.isHidden,
+                       "outline: rendered cell shows job status label")
+            expectEqual(renderedCell.jobStatusLabelForTesting.stringValue, "Exporting: 1,080,000 rows",
+                        "outline: rendered cell displays export progress")
+            expectTrue(jobRect.minY >= -0.5 && nameRect.maxY <= renderedCell.bounds.height + 0.5,
+                       "outline: both lines fit inside rendered cell bounds (\(renderedCell.bounds.height))")
+            expectTrue(jobRect.maxY <= nameRect.minY + 0.5,
+                       "outline: job status is below table name in rendered cell")
+        } else {
+            expectTrue(false, "outline: rendered cell view exists for exporting row")
+        }
+
+        // End export job -> row shrinks back to base height and child shifts back up
+        flowsRawNode.importingRowCount = nil
+        flowsRawNode.job = nil
+        flowsRawNode.jobCancellable = false
+        outline.reloadItem(flowsRawNode)
+        outline.noteHeightOfRows(withIndexesChanged: IndexSet(integer: tableRow))
+        outline.layoutSubtreeIfNeeded()
+
+        let resetTableRect = outline.rect(ofRow: tableRow)
+        let resetChildRect = outline.rect(ofRow: colRow)
+        expectTrue(abs(resetTableRect.height - baseHeight) < 0.5,
+                   "outline: finished table row shrinks back to base height (\(resetTableRect.height))")
+        expectTrue(abs(resetChildRect.minY - resetTableRect.maxY) < 0.5,
+                   "outline: child column shifts back up cleanly (\(resetChildRect.minY) == \(resetTableRect.maxY))")
+    }
 
     // MARK: Loading rows and the pane's waiting form (2026-10-23)
 
