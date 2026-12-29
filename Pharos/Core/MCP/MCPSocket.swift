@@ -146,7 +146,7 @@ final class MCPSocketServer {
         }
     }
 
-    private actor RequestGate {
+    fileprivate actor RequestGate {
         private let limit: Int
         private var inFlight = 0
         private var waiters: [CheckedContinuation<Void, Never>] = []
