@@ -35,7 +35,7 @@ env_logger = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1", features = ["serde-with-str"] }
 csv = "1.3"
-rust_xlsxwriter = "0.82"
+rust_xlsxwriter = { version = "0.82", features = ["constant_memory"] }
 keyring = { version = "3", features = ["apple-native"] }
 urlencoding = "2"
 sqlformat = "0.3"
