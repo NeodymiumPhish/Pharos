@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sqlx::{Column, Row};
+use sqlx::{Column, Executor, Row};
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
@@ -1167,7 +1167,8 @@ async fn stream_export(
     cancel: Option<std::sync::Arc<crate::state::QueryCancel>>,
 ) -> Result<ExportTableResult, String> {
     let tmp = export_temp_path(file_path);
-    let result = stream_export_into(conn, base_sql, &tmp.to_string_lossy(), format, sql_insert_target, null_as_empty,
+    let tmp_str = tmp.to_string_lossy().into_owned();
+    let result = stream_export_into(conn, base_sql, &tmp_str, format, sql_insert_target, null_as_empty,
                                     include_headers, dialect, batch_size, progress_callback, cancel).await;
     finish_export(&tmp, file_path, result)
 }
@@ -1273,16 +1274,16 @@ async fn stream_export_into(
     // Prefer a repeatable-read NO SCROLL cursor for O(N) consistent exports;
     // fall back to LIMIT/OFFSET on non-PostgreSQL servers (e.g. ClickHouse).
     let mut use_cursor = false;
-    if sqlx::raw_sql("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *conn)
+    if (&mut *conn)
+        .execute(sqlx::raw_sql("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         .await
         .is_ok()
     {
         let declare_sql = format!("DECLARE _pharos_export NO SCROLL CURSOR FOR {}", base_sql);
-        if sqlx::raw_sql(&declare_sql).execute(&mut *conn).await.is_ok() {
+        if (&mut *conn).execute(sqlx::raw_sql(&declare_sql)).await.is_ok() {
             use_cursor = true;
         } else {
-            let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+            let _ = (&mut *conn).execute(sqlx::raw_sql("ROLLBACK")).await;
         }
     }
 
@@ -1297,7 +1298,7 @@ async fn stream_export_into(
             )
         };
 
-        let mut stream = sqlx::raw_sql(&batch_sql).fetch(&mut *conn);
+        let mut stream = (&mut *conn).fetch(sqlx::raw_sql(&batch_sql));
         let mut batch: Vec<sqlx::postgres::PgRow> = Vec::with_capacity(batch_size.min(4096) as usize);
         let mut fetch_err: Option<String> = None;
 
@@ -1476,9 +1477,9 @@ async fn stream_export_into(
     }
 
     if use_cursor {
-        let _ = sqlx::raw_sql("CLOSE _pharos_export").execute(&mut *conn).await;
+        let _ = (&mut *conn).execute(sqlx::raw_sql("CLOSE _pharos_export")).await;
         let finish_tx = if loop_result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        let _ = sqlx::raw_sql(finish_tx).execute(&mut *conn).await;
+        let _ = (&mut *conn).execute(sqlx::raw_sql(finish_tx)).await;
     }
     loop_result?;
 
