@@ -1286,45 +1286,51 @@ async fn stream_export_into(
         }
     }
 
-    let loop_result: Result<(), String> = async {
-        loop {
-            let batch_sql = if use_cursor {
-                format!("FETCH FORWARD {} FROM _pharos_export", batch_size)
-            } else {
-                format!(
-                    "SELECT * FROM ({}) AS _pharos_export LIMIT {} OFFSET {}",
-                    base_sql, batch_size, offset
-                )
-            };
+    let mut loop_result: Result<(), String> = Ok(());
+    loop {
+        let batch_sql = if use_cursor {
+            format!("FETCH FORWARD {} FROM _pharos_export", batch_size)
+        } else {
+            format!(
+                "SELECT * FROM ({}) AS _pharos_export LIMIT {} OFFSET {}",
+                base_sql, batch_size, offset
+            )
+        };
 
-            let mut stream = sqlx::raw_sql(&batch_sql).fetch(&mut *conn);
-            let mut batch: Vec<sqlx::postgres::PgRow> = Vec::with_capacity(batch_size.min(4096) as usize);
+        let mut stream = sqlx::raw_sql(&batch_sql).fetch(&mut *conn);
+        let mut batch: Vec<sqlx::postgres::PgRow> = Vec::with_capacity(batch_size.min(4096) as usize);
+        let mut fetch_err: Option<String> = None;
 
-            while let Some(row_result) = stream.next().await {
-                match row_result {
-                    Ok(row) => batch.push(row),
-                    Err(e) => {
-                        drop(stream);
-                        return Err(format!("Failed to fetch rows: {}", e));
-                    }
+        while let Some(row_result) = stream.next().await {
+            match row_result {
+                Ok(row) => batch.push(row),
+                Err(e) => {
+                    fetch_err = Some(format!("Failed to fetch rows: {}", e));
+                    break;
                 }
             }
-            drop(stream);
+        }
+        drop(stream);
+        if let Some(err) = fetch_err {
+            loop_result = Err(err);
+            break;
+        }
 
-            if batch.is_empty() {
-                break;
+        if batch.is_empty() {
+            break;
+        }
+
+        // Populate column metadata from first batch
+        if col_names.is_empty() {
+            for col in batch[0].columns() {
+                col_names.push(col.name().to_string());
             }
+        }
 
-            // Populate column metadata from first batch
-            if col_names.is_empty() {
-                for col in batch[0].columns() {
-                    col_names.push(col.name().to_string());
-                }
-            }
+        let batch_len = batch.len() as u64;
 
-            let batch_len = batch.len() as u64;
-
-            // Write batch based on format
+        // Write batch based on format (sync closure keeps `?` local without a nested async block)
+        let write_result: Result<(), String> = (|| {
             match format {
                 ExportFormat::Csv | ExportFormat::Tsv => {
                     let delimiter = match format {
@@ -1446,23 +1452,28 @@ async fn stream_export_into(
                     }
                 }
             }
-
-            total_exported += batch_len;
-            offset += batch_len as i64;
-
-            if let Some(ref cb) = progress_callback {
-                cb(total_exported, false);
-            }
-            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                return Err(crate::commands::query::QUERY_CANCELLED.to_string());
-            }
-
-            if batch_len < batch_size as u64 {
-                break;
-            }
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            loop_result = Err(err);
+            break;
         }
-        Ok(())
-    }.await;
+
+        total_exported += batch_len;
+        offset += batch_len as i64;
+
+        if let Some(ref cb) = progress_callback {
+            cb(total_exported, false);
+        }
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            loop_result = Err(crate::commands::query::QUERY_CANCELLED.to_string());
+            break;
+        }
+
+        if batch_len < batch_size as u64 {
+            break;
+        }
+    }
 
     if use_cursor {
         let _ = sqlx::raw_sql("CLOSE _pharos_export").execute(&mut *conn).await;
