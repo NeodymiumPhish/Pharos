@@ -1501,6 +1501,35 @@ final class ConnectionsManagerVC: NSViewController {
     /// the Show button — so a masked field stays masked either way, and a record
     /// whose password is already on screen keeps it until the selection changes.
     @objc private func requireAuthChanged() {
+        if requireAuthCheckbox.state == .off,
+           draftBaseline?.requiresAuthentication == true,
+           !passwordRevealed {
+            // Keep the gate enabled until the device owner authenticates.
+            requireAuthCheckbox.state = .on
+            let selectionAtRequest = selectedId
+            let name = DisplayEscape.escapedTrimmed(draft?.name ?? "").ifEmpty(String(localized: "this connection"))
+            requireAuthCheckbox.isEnabled = false
+            Task { @MainActor in
+                let outcome = await DeviceOwnerGate.authenticate(
+                    reason: String(localized: "turn off authentication for \(name)"))
+                self.requireAuthCheckbox.isEnabled = true
+                guard self.selectedId == selectionAtRequest else { return }
+                switch outcome {
+                case .authenticated:
+                    self.passwordRevealed = true
+                    self.showPasswordAuthNote("")
+                    self.requireAuthCheckbox.state = .off
+                    self.syncFormIntoDraft()
+                    self.applyPasswordGateState(storedPassword: self.draft?.password ?? "")
+                case .cancelled:
+                    self.showPasswordAuthNote(String(localized: "Cancelled. Authentication remains required."))
+                case .failed(let reason):
+                    self.showPasswordAuthNote(reason)
+                    Log.ui.error("Disable auth refused: \(reason, privacy: .public)")
+                }
+            }
+            return
+        }
         syncFormIntoDraft()
         applyPasswordGateState(storedPassword: draft?.password ?? "")
     }
@@ -1665,6 +1694,23 @@ final class ConnectionsManagerVC: NSViewController {
 
     // MARK: - Save / Revert / Test
 
+    /// True when saving would alter the auth gate, destination, TLS, or SSH
+    /// settings of an already-gated connection without prior authentication.
+    private func requiresGateBeforeSave(_ d: ConnectionConfig) -> Bool {
+        guard let base = draftBaseline, base.requiresAuthentication, !passwordRevealed else {
+            return false
+        }
+        return !d.requiresAuthentication
+            || d.host != base.host
+            || d.port != base.port
+            || d.database != base.database
+            || d.username != base.username
+            || d.sslMode != base.sslMode
+            || d.sslRootCertPath != base.sslRootCertPath
+            || d.readOnly != base.readOnly
+            || SshTunnelForm.fingerprint(d.sshTunnel) != SshTunnelForm.fingerprint(base.sshTunnel)
+    }
+
     @objc private func saveChanges() { saveChangesInternal() }
 
     /// Saves the draft. False, with a beep, when it cannot: a required field
@@ -1672,6 +1718,29 @@ final class ConnectionsManagerVC: NSViewController {
     @discardableResult
     private func saveChangesInternal() -> Bool {
         guard var d = draft, isDraftValid() else { NSSound.beep(); return false }
+
+        if requiresGateBeforeSave(d) {
+            let selectionAtRequest = selectedId
+            let name = DisplayEscape.escapedTrimmed(d.name).ifEmpty(String(localized: "this connection"))
+            Task { @MainActor in
+                let outcome = await DeviceOwnerGate.authenticate(
+                    reason: String(localized: "modify security or destination settings for \(name)"))
+                guard self.selectedId == selectionAtRequest else { return }
+                switch outcome {
+                case .authenticated:
+                    self.passwordRevealed = true
+                    self.showPasswordAuthNote("")
+                    self.applyPasswordGateState(storedPassword: self.draft?.password ?? "")
+                    self.saveChangesInternal()
+                case .cancelled:
+                    self.showPasswordAuthNote(String(localized: "Cancelled. Changes were not saved."))
+                case .failed(let reason):
+                    self.showPasswordAuthNote(reason)
+                    Log.ui.error("Gated save refused: \(reason, privacy: .public)")
+                }
+            }
+            return false
+        }
 
         // The name is an AUTHORED LABEL, so the store receives it COMMITTED —
         // sanitised and trimmed — the same producer a tag name and a workspace
@@ -1741,6 +1810,38 @@ final class ConnectionsManagerVC: NSViewController {
 
     @objc private func testConnection() {
         guard let d = draft else { return }
+        if draftBaseline?.requiresAuthentication == true && !passwordRevealed {
+            let selectionAtRequest = selectedId
+            let name = DisplayEscape.escapedTrimmed(d.name).ifEmpty(String(localized: "this connection"))
+            testButton.isEnabled = false
+            Task { @MainActor in
+                let outcome = await DeviceOwnerGate.authenticate(
+                    reason: String(localized: "test \(name)"))
+                guard self.selectedId == selectionAtRequest else {
+                    self.testButton.isEnabled = true
+                    return
+                }
+                switch outcome {
+                case .authenticated:
+                    self.passwordRevealed = true
+                    self.showPasswordAuthNote("")
+                    self.applyPasswordGateState(storedPassword: self.draft?.password ?? "")
+                    self.performTestConnection(d)
+                case .cancelled:
+                    self.testButton.isEnabled = true
+                    self.showPasswordAuthNote(String(localized: "Cancelled. Connection was not tested."))
+                case .failed(let reason):
+                    self.testButton.isEnabled = true
+                    self.showPasswordAuthNote(reason)
+                    Log.ui.error("Gated test refused: \(reason, privacy: .public)")
+                }
+            }
+            return
+        }
+        performTestConnection(d)
+    }
+
+    private func performTestConnection(_ d: ConnectionConfig) {
         testButton.isEnabled = false
         testSpinner.isHidden = false
         testSpinner.startAnimation(nil)
@@ -1886,14 +1987,14 @@ final class ConnectionsManagerVC: NSViewController {
             func removeTemporaryRecord() async {
                 guard saved else { return }
                 try? await PharosCore.disconnect(connectionId: tempId)
-                try? PharosCore.deleteConnection(id: tempId)
+                try? await PharosCore.deleteConnectionAsync(id: tempId)
             }
             do {
                 var tempConfig = config
                 tempConfig.id = tempId
                 // Reading a DuckDB file's schemas must never create or change it.
                 if tempConfig.isDuckDB && !tempConfig.isInMemoryDuckDB { tempConfig.readOnly = true }
-                try PharosCore.saveConnection(tempConfig)
+                try await PharosCore.saveConnectionAsync(tempConfig)
                 saved = true
                 let info = try await PharosCore.connect(connectionId: tempId)
                 guard info.status == .connected else {

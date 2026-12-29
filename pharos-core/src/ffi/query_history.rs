@@ -134,7 +134,8 @@ pub extern "C" fn pharos_get_query_history_result(
         let state = app_state();
         let rt = runtime();
         let id = unsafe { c_str_to_string(entry_id) };
-        match rt.block_on(crate::commands::get_query_history_result(id, state)) {
+        let want_block = !out_block.is_null() && !out_len.is_null();
+        match rt.block_on(crate::commands::get_query_history_result_with_block(id, want_block, state)) {
             Ok(Some(data)) => stored_result_c_string(data, out_block, out_len),
             Ok(None) => std::ptr::null_mut(),
             Err(e) => to_c_string(&serde_json::json!({"error": e.to_string()}).to_string()),

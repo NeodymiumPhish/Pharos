@@ -6,35 +6,45 @@ use crate::state::AppState;
 
 /// Sanitize error messages to remove sensitive data like passwords
 pub(crate) fn sanitize_error(error: &str) -> String {
-    // Remove anything that looks like a postgres connection URL
     let mut sanitized = error.to_string();
 
-    // Replace postgres:// URLs with credentials hidden
-    if sanitized.contains("postgres://") {
-        // Pattern: postgres://user:pass@host:port/db
-        if let Some(start) = sanitized.find("postgres://") {
-            if let Some(at_pos) = sanitized[start..].find('@') {
-                let end = start + at_pos + 1;
-                sanitized = format!(
-                    "{}postgres://[credentials]@{}",
-                    &sanitized[..start],
-                    &sanitized[end..]
-                );
+    // Replace every postgres:// and postgresql:// URL's userinfo credentials.
+    for scheme in ["postgresql://", "postgres://"] {
+        let mut search_from = 0;
+        loop {
+            let lower = sanitized.to_ascii_lowercase();
+            let Some(rel) = lower[search_from..].find(scheme) else { break };
+            let start = search_from + rel;
+            let after_scheme = start + scheme.len();
+            let authority_end = sanitized[after_scheme..]
+                .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '\'' || c == '"')
+                .map(|o| after_scheme + o)
+                .unwrap_or(sanitized.len());
+            if let Some(at_rel) = sanitized[after_scheme..authority_end].rfind('@') {
+                let end = after_scheme + at_rel + 1;
+                let replacement = format!("{scheme}[credentials]@");
+                sanitized.replace_range(start..end, &replacement);
+                search_from = start + replacement.len();
+            } else {
+                search_from = authority_end;
             }
         }
     }
 
-    // Also remove any password= parameters
-    while let Some(start) = sanitized.find("password=") {
-        let after = &sanitized[start + 9..];
+    // Remove password= parameters case-insensitively.
+    let mut search_from = 0;
+    loop {
+        let lower = sanitized.to_ascii_lowercase();
+        let Some(rel) = lower[search_from..].find("password=") else { break };
+        let start = search_from + rel;
+        let value_start = start + "password=".len();
+        let after = &sanitized[value_start..];
         let end_offset = after
             .find(|c: char| c.is_whitespace() || c == '&' || c == '"' || c == '\'' || c == ';')
             .unwrap_or(after.len());
-        sanitized = format!(
-            "{}password=[hidden]{}",
-            &sanitized[..start],
-            &after[end_offset..]
-        );
+        let replacement = "password=[hidden]";
+        sanitized.replace_range(start..(value_start + end_offset), replacement);
+        search_from = start + replacement.len();
     }
 
     sanitized
@@ -213,17 +223,13 @@ pub async fn delete_connection(
     connection_id: String,
     state: &AppState,
 ) -> Result<(), String> {
-    // A DuckDB record: close its database (the file itself is the user's
-    // and stays where it is).
-    super::duck::disconnect(&connection_id, state).await;
+    // Tear down metadata/config/secrets promptly and detach slow network,
+    // DuckDB, and SSH teardown so deletion never stalls on an unreachable host.
+    let duck = state.remove_duck(&connection_id);
     super::duck_attach::detach_all_for(&connection_id, state).await;
-    // Disconnect if connected: the tabs' own connections first.
-    super::tab_session::close_sessions_for_connection(state, &connection_id).await;
     state.forget_session_options(&connection_id);
-    if let Some(pool) = state.remove_pool(&connection_id) {
-        pool.close().await;
-    }
-    close_tunnel(&connection_id, state).await;
+    let pool = state.remove_pool(&connection_id);
+    let tunnel = state.take_tunnel(&connection_id);
 
     // Delete every secret this connection owns, in one keychain write
     {
@@ -242,6 +248,18 @@ pub async fn delete_connection(
 
     // Remove from in-memory cache
     state.remove_config(&connection_id);
+
+    tokio::spawn(async move {
+        if let Some(pool) = pool {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pool.close()).await;
+        }
+        if let Some(tunnel) = tunnel {
+            tunnel.close().await;
+        }
+        if let Some(duck) = duck {
+            let _ = tokio::task::spawn_blocking(move || drop(duck)).await;
+        }
+    });
 
     Ok(())
 }

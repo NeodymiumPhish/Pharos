@@ -593,7 +593,10 @@ enum MCPToolHandlers {
                 "finished_at": .string(isoFormatter.string(from: run.finishedAt)),
                 "execution_time_ms": .int(Int(run.executionTimeMs)),
             ]
-            if withheld.isEmpty { r["ran_sql"] = .string(run.renderedSQL) }
+            let referencesVariables = run.rawSQL.map { !VariableSubstitutor.referencedNames(in: $0).isEmpty } ?? false
+            if withheld.isEmpty && (sharesVariableValues || !referencesVariables) {
+                r["ran_sql"] = .string(run.renderedSQL)
+            }
             switch run.summary {
             case let .rows(count, hasMore):
                 r["rows"] = .int(count)

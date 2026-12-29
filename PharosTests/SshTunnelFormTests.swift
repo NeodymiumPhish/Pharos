@@ -181,6 +181,16 @@ func runTests() {
     expect(SshTunnelForm.isValidForSave(offWithBadPort) && SshTunnelForm.portProblem(offWithBadPort) == nil,
            "a bad port in a tunnel that is off does not block Save")
 
+    // Leading-dash / control-character values must be rejected to prevent SSH option injection.
+    expect(!SshTunnelForm.isValidForSave(SshTunnelForm.Fields(enabled: true, host: "-oProxyCommand=id", port: "22")),
+           "leading dash in SSH host is rejected")
+    expect(!SshTunnelForm.isValidForSave(SshTunnelForm.Fields(enabled: true, host: "bastion", port: "22", user: "-oProxyCommand=id")),
+           "leading dash in SSH user is rejected")
+    expect(!SshTunnelForm.isValidForSave(SshTunnelForm.Fields(enabled: true, host: "bastion", port: "22", keyPath: "-bad")),
+           "leading dash in SSH key path is rejected")
+    expect(!SshTunnelForm.isValidForSave(SshTunnelForm.Fields(enabled: true, host: "bastion\n", port: "22")),
+           "newline in SSH host is rejected")
+
     // MARK: Fingerprint
 
     // 10. The fingerprint decides whether a fetched schema list still

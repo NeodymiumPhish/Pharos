@@ -65,6 +65,13 @@ func runTests() {
     expectKeywords("DELETE FROM a; DELETE FROM b; DROP TABLE c",
                    ["DELETE", "DROP"], "duplicates collapsed, order preserved")
 
+    // MARK: - PostgreSQL E'...' escape literals and standard strings
+
+    expectKeywords(#"SELECT E'\''; DROP TABLE users;"#, ["DROP"], "DROP after E'\\'' escaped quote")
+    expectKeywords(#"SELECT E'\\'; DROP TABLE users;"#, ["DROP"], "DROP after E'\\\\' escaped backslash")
+    expectKeywords("SELECT E'a'\n'\\'; DROP TABLE users;'", [], "multi-line E'...' continuation keeps backslash escape")
+    expectKeywords(#"SELECT 'a\'; DROP TABLE users;'"#, ["DROP"], "standard string treats backslash as literal")
+
     if failures > 0 {
         print("\n\(failures) failure(s)")
         exit(1)

@@ -144,9 +144,12 @@ extension ResultTable {
     /// as the grid touches them. Slow (it writes the whole block): call it off
     /// the main thread.
     func spilled(to directory: URL) throws -> ResultTable {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        chmod(directory.path, 0o700)
         let url = directory.appendingPathComponent(UUID().uuidString + ".prb")
         try block.write(to: url)
+        chmod(url.path, 0o600)
         defer { try? FileManager.default.removeItem(at: url) }
         let mapped = try Data(contentsOf: url, options: .alwaysMapped)
         return ResultTable(storage: try ResultTableStorage(data: mapped as NSData, isFileBacked: true))
@@ -382,14 +385,27 @@ final class ResultTableStorage: @unchecked Sendable {
         let rows = u32(8), columns = u32(12)
         let bitmapLength = (rows + 7) / 8
         func padded(_ n: Int) -> Int { (n + 3) & ~3 }
+        let (rowsPlusOne, rpoOverflow) = rows.addingReportingOverflow(1)
+        let (offsetsBytes, obOverflow) = rowsPlusOne.multipliedReportingOverflow(by: 4)
+        let (minBase, mbOverflow) = 4.addingReportingOverflow(padded(bitmapLength))
+        let (minPerCol, mpcOverflow) = minBase.addingReportingOverflow(offsetsBytes)
+        let (minTotal, mtOverflow) = columns.multipliedReportingOverflow(by: minPerCol)
+        guard !rpoOverflow, !obOverflow, !mbOverflow, !mpcOverflow, !mtOverflow,
+              minTotal <= length - 16 else {
+            throw ResultTableError.badBlock("PRB1 header dimensions exceed block length")
+        }
         var at = 16
         var bitmapAt: [Int] = [], offsetsAt: [Int] = [], textAt: [Int] = []
         bitmapAt.reserveCapacity(columns); offsetsAt.reserveCapacity(columns); textAt.reserveCapacity(columns)
         for c in 0..<columns {
             guard at + 4 <= length else { throw ResultTableError.badBlock("column \(c) is cut short") }
             let byteLength = u32(at); at += 4
-            let need = padded(bitmapLength) + 4 * (rows + 1) + padded(byteLength)
-            guard need <= length - at else { throw ResultTableError.badBlock("column \(c) is cut short") }
+            let (paddedLen, plOverflow) = byteLength.addingReportingOverflow(3)
+            let alignedLen = paddedLen & ~3
+            let (need, needOverflow) = (minPerCol - 4).addingReportingOverflow(alignedLen)
+            guard !plOverflow, !needOverflow, need <= length - at else {
+                throw ResultTableError.badBlock("column \(c) is cut short")
+            }
             bitmapAt.append(at); at += padded(bitmapLength)
             offsetsAt.append(at)
             // Offsets start at 0, never fall, and end at the text's length.

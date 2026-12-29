@@ -130,10 +130,27 @@ enum SshTunnelForm {
         fields.enabled && fields.host.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    static func hasUnsafeOptionValue(_ fields: Fields) -> Bool {
+        guard fields.enabled else { return false }
+        func unsafe(_ text: String, allowSpace: Bool) -> Bool {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return false }
+            if trimmed.hasPrefix("-") { return true }
+            return text.unicodeScalars.contains { s in
+                s.value < 0x20 || s.value == 0x7F
+                    || (!allowSpace && CharacterSet.whitespacesAndNewlines.contains(s))
+            }
+        }
+        return unsafe(fields.host, allowSpace: false)
+            || unsafe(fields.user, allowSpace: false)
+            || unsafe(fields.keyPath, allowSpace: true)
+    }
+
     /// Whether Save may write the tunnel the form describes: a host
-    /// (`isHostMissing`) and a port (`portProblem`).
+    /// (`isHostMissing`), a port (`portProblem`), and no option-injection
+    /// characters (`hasUnsafeOptionValue`).
     static func isValidForSave(_ fields: Fields) -> Bool {
-        portProblem(fields) == nil && !isHostMissing(fields)
+        portProblem(fields) == nil && !isHostMissing(fields) && !hasUnsafeOptionValue(fields)
     }
 
     /// The tunnel the form describes, or `nil` when the checkbox is off.

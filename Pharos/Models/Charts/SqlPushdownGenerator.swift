@@ -128,7 +128,9 @@ enum SqlPushdownGenerator {
         if numericBinned, let countExpr = binCountExpr(bin.numeric) {   // numeric width_bucket needs the range CTE
             let id = quoteIdent(catCol.name)
             let sql = """
-            WITH _pharos_src AS ( \(userSQL) ),
+            WITH _pharos_src AS (
+            \(userSQL)
+            ),
                  _r AS (SELECT min(\(id)) AS lo, max(\(id)) AS hi, \(countExpr) AS n FROM _pharos_src)
             SELECT CASE WHEN _r.lo = _r.hi THEN 1
                         ELSE LEAST(\(widthBucket(id, lo: "_r.lo", hi: "_r.hi", n: "_r.n", dialect: dialect)), _r.n) END AS _bucket,
@@ -143,7 +145,9 @@ enum SqlPushdownGenerator {
         let seriesGrp = series.map { ", \(quoteIdent($0.name))" } ?? ""
         let sql = """
         SELECT \(catExpr) AS _cat\(seriesSel), \(agg) AS _val
-        FROM ( \(userSQL) ) AS _pharos_src
+        FROM (
+        \(userSQL)
+        ) AS _pharos_src
         GROUP BY \(catExpr)\(seriesGrp)
         ORDER BY _val DESC LIMIT \(groupCap)
         """
@@ -160,7 +164,9 @@ enum SqlPushdownGenerator {
         let order = dialect == .duckdb ? "hash(_pharos_src)" : "hashtext((_pharos_src.*)::text)"
         let sql = """
         SELECT \(x) AS _x, \(y) AS _y
-        FROM ( \(userSQL) ) AS _pharos_src
+        FROM (
+        \(userSQL)
+        ) AS _pharos_src
         WHERE \(x) IS NOT NULL AND \(y) IS NOT NULL
         ORDER BY \(order)
         LIMIT \(scatterSampleCap)
@@ -205,7 +211,9 @@ enum SqlPushdownGenerator {
         // A numeric axis is width_bucketed via a per-axis range CTE (_rx/_ry),
         // carrying lo/hi/n back as _xlo/_xhi/_xn so the builder can label ranges.
         let sql = """
-        WITH _pharos_src AS ( \(userSQL) )\(cteBlock),
+        WITH _pharos_src AS (
+        \(userSQL)
+        )\(cteBlock),
         _agg AS (
           SELECT \(ax.sel) AS _x, \(ay.sel) AS _y\(ax.extraSel)\(ay.extraSel), \(agg) AS _val
           FROM _pharos_src\(fromExtra)

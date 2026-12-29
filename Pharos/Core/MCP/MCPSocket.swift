@@ -133,12 +133,40 @@ final class MCPSocketServer {
         fileprivate var source: DispatchSourceRead?
         fileprivate var buffer = MCPLineBuffer()
         fileprivate let writeQueue: DispatchQueue
+        fileprivate let requestGate = RequestGate(limit: 16)
+        fileprivate let writeLock = NSLock()
+        fileprivate var queuedWriteBytes = 0
+        fileprivate static let maxQueuedWriteBytes = 32 * 1024 * 1024
         fileprivate var closed = false
 
         init(fd: Int32, session: MCPSession) {
             self.fd = fd
             self.session = session
             writeQueue = DispatchQueue(label: "com.pharos.mcp.write.\(fd)")
+        }
+    }
+
+    private actor RequestGate {
+        private let limit: Int
+        private var inFlight = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(limit: Int) { self.limit = limit }
+
+        func acquire() async {
+            if inFlight < limit {
+                inFlight += 1
+                return
+            }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        func release() {
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            } else if inFlight > 0 {
+                inFlight -= 1
+            }
         }
     }
 
@@ -281,17 +309,39 @@ final class MCPSocketServer {
         }
         for line in lines {
             let session = connection.session
+            let gate = connection.requestGate
             Task.detached { [weak self, weak connection] in
-                guard let response = await session.handle(line: line), let connection else { return }
+                await gate.acquire()
+                let response = await session.handle(line: line)
+                await gate.release()
+                guard let response, let connection else { return }
                 self?.send(response, on: connection)
             }
         }
     }
 
     private func send(_ line: String, on connection: Connection) {
+        let payload = Data((line + "\n").utf8)
+        connection.writeLock.lock()
+        let projected = connection.queuedWriteBytes + payload.count
+        if projected > Connection.maxQueuedWriteBytes {
+            connection.writeLock.unlock()
+            queue.async { [weak self, weak connection] in
+                guard let self, let connection else { return }
+                self.closeOnQueue(connection, notify: true)
+            }
+            return
+        }
+        connection.queuedWriteBytes = projected
+        connection.writeLock.unlock()
         connection.writeQueue.async {
+            defer {
+                connection.writeLock.lock()
+                connection.queuedWriteBytes = max(0, connection.queuedWriteBytes - payload.count)
+                connection.writeLock.unlock()
+            }
             guard !connection.closed else { return }
-            MCPSocketIO.writeAll(connection.fd, Data((line + "\n").utf8))
+            MCPSocketIO.writeAll(connection.fd, payload)
         }
     }
 

@@ -71,6 +71,22 @@ class ResultsFindController: NSObject, NSSearchFieldDelegate, ResultsTableFindRo
     private(set) var findMatches: [(row: Int, colId: String)] = []
     private(set) var findMatchSet: Set<CellAddress> = Set()
     private(set) var currentMatchIndex: Int = -1
+    private var pendingSearchWork: DispatchWorkItem?
+    private let generationLock = NSLock()
+    private var searchGeneration = 0
+
+    private func nextSearchGeneration() -> Int {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        searchGeneration += 1
+        return searchGeneration
+    }
+
+    private func currentSearchGeneration() -> Int {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return searchGeneration
+    }
 
     weak var delegate: ResultsFindControllerDelegate?
 
@@ -142,6 +158,9 @@ class ResultsFindController: NSObject, NSSearchFieldDelegate, ResultsTableFindRo
     }
 
     @objc func closeFind(_: Any?) {
+        pendingSearchWork?.cancel()
+        pendingSearchWork = nil
+        _ = nextSearchGeneration()
         isFindVisible = false
         isFilterMode = false
         filterToggleButton.state = .off
@@ -168,37 +187,46 @@ class ResultsFindController: NSObject, NSSearchFieldDelegate, ResultsTableFindRo
             showFind()
         }
         findField.stringValue = text
-        findFieldChanged(findField)
+        runSearch(immediate: true)
     }
 
     // MARK: - Filter Toggle & Clear
 
     @objc private func filterToggleChanged() {
         isFilterMode = filterToggleButton.state == .on
-        findFieldChanged(findField)
+        runSearch(immediate: true)
     }
 
     @objc private func clearFindField() {
         findField.stringValue = ""
-        findFieldChanged(findField)
+        runSearch(immediate: true)
     }
 
     // MARK: - Search Execution
 
     @objc func findFieldChanged(_ sender: NSSearchField) {
+        runSearch(immediate: sender.stringValue.isEmpty)
+    }
+
+    private func runSearch(immediate: Bool) {
         guard let delegate = delegate else { return }
+        pendingSearchWork?.cancel()
+        pendingSearchWork = nil
+        let generation = nextSearchGeneration()
+
         // The RAW field text. `CellMatcher` owns case folding now — lowering
         // it here would have made "Match case" impossible and would break a
         // regular expression's own character classes.
-        let query = sender.stringValue
+        let query = findField.stringValue
         findClearButton.isHidden = query.isEmpty
 
         let matcher = CellMatcher(pattern: query, mode: findMode, matchCase: findMatchCase)
         applyPatternValidity(matcher.isValid)
 
         let rows = delegate.findRows
-        let columns = delegate.findColumns
-        var displayRows = delegate.findUnfilteredDisplayRows
+        let columnCount = delegate.findColumns.count
+        let unfilteredRows = delegate.findUnfilteredDisplayRows
+        let filterMode = isFilterMode
 
         // A half-typed regular expression is the normal state of the field
         // while the user types one. It must not crash, and it must not match
@@ -209,7 +237,7 @@ class ResultsFindController: NSObject, NSSearchFieldDelegate, ResultsTableFindRo
             currentMatchIndex = -1
             findCountLabel.stringValue = String(localized: "Invalid pattern")
             delegate.findControllerDidUpdateResults(
-                displayRows: displayRows,
+                displayRows: unfilteredRows,
                 matchSet: Set(),
                 currentMatchRow: -1,
                 currentMatchColId: nil
@@ -223,7 +251,7 @@ class ResultsFindController: NSObject, NSSearchFieldDelegate, ResultsTableFindRo
             currentMatchIndex = -1
             findCountLabel.stringValue = ""
             delegate.findControllerDidUpdateResults(
-                displayRows: displayRows,
+                displayRows: unfilteredRows,
                 matchSet: Set(),
                 currentMatchRow: -1,
                 currentMatchColId: nil
@@ -231,56 +259,68 @@ class ResultsFindController: NSObject, NSSearchFieldDelegate, ResultsTableFindRo
             return
         }
 
-        // Find all matching cells and track which rows have matches
-        var matchingRowIndices = Set<Int>()
-
-        findMatches = []
-        findMatchSet = Set()
-
-        for (displayIdx, rowIdx) in displayRows.enumerated() {
-            for colIdx in columns.indices {
-                let colId = "col_\(colIdx)"
-                if let value = rows.string(rowIdx, colIdx), matcher.matches(value) {
-                    findMatches.append((row: displayIdx, colId: colId))
-                    findMatchSet.insert(CellAddress(row: displayIdx, colId: colId))
-                    matchingRowIndices.insert(rowIdx)
-                }
+        let work = DispatchWorkItem { [weak self] in
+            // Single pass over the immutable ResultTable off the main thread.
+            let colIds = (0..<columnCount).map { "col_\($0)" }
+            var matches: [(row: Int, colId: String)] = []
+            var matchSet: Set<CellAddress> = []
+            var filteredRows: [Int] = []
+            if filterMode {
+                filteredRows.reserveCapacity(unfilteredRows.count)
             }
-        }
 
-        // If filter mode, narrow displayRows and rebuild match indices
-        if isFilterMode {
-            displayRows = delegate.findUnfilteredDisplayRows.filter { matchingRowIndices.contains($0) }
-
-            findMatches = []
-            findMatchSet = Set()
-            for (displayIdx, rowIdx) in displayRows.enumerated() {
-                for colIdx in columns.indices {
-                    let colId = "col_\(colIdx)"
+            for (displayIdx, rowIdx) in unfilteredRows.enumerated() {
+                if let self, self.currentSearchGeneration() != generation { return }
+                var rowMatched = false
+                let outRowIdx = filterMode ? filteredRows.count : displayIdx
+                for colIdx in 0..<columnCount {
                     if let value = rows.string(rowIdx, colIdx), matcher.matches(value) {
-                        findMatches.append((row: displayIdx, colId: colId))
-                        findMatchSet.insert(CellAddress(row: displayIdx, colId: colId))
+                        rowMatched = true
+                        let colId = colIds[colIdx]
+                        matches.append((row: outRowIdx, colId: colId))
+                        matchSet.insert(CellAddress(row: outRowIdx, colId: colId))
                     }
                 }
+                if filterMode && rowMatched {
+                    filteredRows.append(rowIdx)
+                }
+            }
+
+            let nextDisplayRows = filterMode ? filteredRows : unfilteredRows
+            DispatchQueue.main.async {
+                guard let self,
+                      self.isFindVisible,
+                      self.currentSearchGeneration() == generation,
+                      let delegate = self.delegate else { return }
+                self.pendingSearchWork = nil
+                self.findMatches = matches
+                self.findMatchSet = matchSet
+
+                if matches.isEmpty {
+                    self.currentMatchIndex = -1
+                    self.findCountLabel.stringValue = "No matches"
+                } else {
+                    self.currentMatchIndex = 0
+                    self.findCountLabel.stringValue = "1 of \(matches.count)"
+                    self.scrollToMatch(at: 0)
+                }
+
+                let (matchRow, matchColId) = self.currentMatchAddress
+                delegate.findControllerDidUpdateResults(
+                    displayRows: nextDisplayRows,
+                    matchSet: matchSet,
+                    currentMatchRow: matchRow,
+                    currentMatchColId: matchColId
+                )
             }
         }
 
-        if findMatches.isEmpty {
-            currentMatchIndex = -1
-            findCountLabel.stringValue = "No matches"
+        if immediate || (rows.rowCount * columnCount <= 2_500) {
+            DispatchQueue.global(qos: .userInitiated).async(execute: work)
         } else {
-            currentMatchIndex = 0
-            findCountLabel.stringValue = "1 of \(findMatches.count)"
-            scrollToMatch(at: 0)
+            pendingSearchWork = work
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
         }
-
-        let (matchRow, matchColId) = currentMatchAddress
-        delegate.findControllerDidUpdateResults(
-            displayRows: displayRows,
-            matchSet: findMatchSet,
-            currentMatchRow: matchRow,
-            currentMatchColId: matchColId
-        )
     }
 
     /// Red text in the field while the pattern cannot be compiled. The field

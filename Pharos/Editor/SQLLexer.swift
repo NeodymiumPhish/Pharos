@@ -28,6 +28,8 @@ struct SQLLexer {
     static func buildStateMap(chars: [unichar], length: Int) -> [SQLLexState] {
         var stateMap = [SQLLexState](repeating: .normal, count: length)
         var state: SQLLexState = .normal
+        var singleQuoteEscapes = false
+        var continuationEscapeAt = -1
         var i = 0
 
         while i < length {
@@ -36,6 +38,11 @@ struct SQLLexer {
             switch state {
             case .normal:
                 if ch == Self.uc("'") {
+                    let isEscapePrefix = i > 0
+                        && (chars[i - 1] == Self.uc("E") || chars[i - 1] == Self.uc("e"))
+                        && (i < 2 || !isIdentChar(chars[i - 2]))
+                    singleQuoteEscapes = isEscapePrefix || i == continuationEscapeAt
+                    continuationEscapeAt = -1
                     state = .singleQuote
                     stateMap[i] = .singleQuote
                 } else if ch == Self.uc("\"") {
@@ -64,11 +71,60 @@ struct SQLLexer {
 
             case .singleQuote:
                 stateMap[i] = .singleQuote
-                if ch == Self.uc("'") {
+                if singleQuoteEscapes && ch == Self.uc("\\") {
+                    i += 1
+                    if i < length { stateMap[i] = .singleQuote }
+                } else if ch == Self.uc("'") {
                     if i + 1 < length, chars[i + 1] == Self.uc("'") {
                         i += 1
                         if i < length { stateMap[i] = .singleQuote }
                     } else {
+                        if singleQuoteEscapes {
+                            // PostgreSQL keeps escape-string semantics across
+                            // 'segment1'\n'segment2' continuations separated by
+                            // whitespace/comments containing at least one newline.
+                            var j = i + 1
+                            var sawNewline = false
+                            while j < length {
+                                let c = chars[j]
+                                if c == 0x0A || c == 0x0D {
+                                    sawNewline = true
+                                    j += 1
+                                } else if c == 0x20 || c == 0x09 || c == 0x0C || c == 0x0B {
+                                    j += 1
+                                } else if c == Self.uc("-"), j + 1 < length, chars[j + 1] == Self.uc("-") {
+                                    j += 2
+                                    while j < length && chars[j] != 0x0A { j += 1 }
+                                    if j < length {
+                                        sawNewline = true
+                                        j += 1
+                                    }
+                                } else if c == Self.uc("/"), j + 1 < length, chars[j + 1] == Self.uc("*") {
+                                    var depth = 1
+                                    j += 2
+                                    while j < length && depth > 0 {
+                                        if chars[j] == 0x0A || chars[j] == 0x0D {
+                                            sawNewline = true
+                                            j += 1
+                                        } else if chars[j] == Self.uc("/"), j + 1 < length, chars[j + 1] == Self.uc("*") {
+                                            depth += 1
+                                            j += 2
+                                        } else if chars[j] == Self.uc("*"), j + 1 < length, chars[j + 1] == Self.uc("/") {
+                                            depth -= 1
+                                            j += 2
+                                        } else {
+                                            j += 1
+                                        }
+                                    }
+                                } else {
+                                    break
+                                }
+                            }
+                            if sawNewline && j < length && chars[j] == Self.uc("'") {
+                                continuationEscapeAt = j
+                            }
+                        }
+                        singleQuoteEscapes = false
                         state = .normal
                     }
                 }

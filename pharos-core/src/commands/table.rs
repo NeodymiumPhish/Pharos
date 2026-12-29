@@ -22,6 +22,12 @@ pub(crate) fn validate_file_path(path: &str) -> Result<(), String> {
         return Err("File path must be absolute".to_string());
     }
 
+    // Refuse a symlink at the target path itself so callers cannot follow an
+    // unexpected link outside allowed directories.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Invalid file path: symbolic links are not allowed".to_string());
+    }
+
     let file_name = path.file_name()
         .ok_or_else(|| "Invalid file path: no file name".to_string())?;
     let parent = path.parent()
@@ -37,12 +43,19 @@ pub(crate) fn validate_file_path(path: &str) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let allowed_prefixes = [
-            format!("{}/", home),
+        let mut allowed_prefixes: Vec<String> = vec![
             "/tmp/".to_string(),
+            "/private/tmp/".to_string(),
             "/var/folders/".to_string(),
+            "/private/var/folders/".to_string(),
+            "/Volumes/".to_string(),
         ];
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let prefix = if home.ends_with('/') { home } else { format!("{home}/") };
+                allowed_prefixes.push(prefix);
+            }
+        }
         if !allowed_prefixes.iter().any(|prefix| path_str.starts_with(prefix)) {
             return Err("File path not in allowed directory".to_string());
         }
@@ -51,92 +64,122 @@ pub(crate) fn validate_file_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Map a PostgreSQL data type to a type suitable for casting from text.
-/// This allows CSV text values to be properly converted to the target column type.
-fn map_data_type_for_cast(data_type: &str) -> &str {
-    let dt = data_type.to_lowercase();
+/// Strictly validate a PostgreSQL type expression before interpolating it in `$n::type`.
+fn is_safe_pg_type_expr(expr: &str) -> bool {
+    !expr.is_empty()
+        && !expr.contains(';')
+        && !expr.contains("--")
+        && !expr.contains("/*")
+        && expr.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '.' | ' ' | '"' | '[' | ']' | '(' | ')' | ',')
+        })
+}
 
-    // Handle array types - they need special handling
-    if dt.starts_with('_') || dt.ends_with("[]") {
-        return data_type;
+/// Map a PostgreSQL `information_schema` data type to a validated cast expression.
+fn safe_pg_type_cast(data_type: &str) -> Result<String, String> {
+    let dt = data_type.trim().to_lowercase();
+
+    let mapped: Option<&str> = match dt.as_str() {
+        "smallint" | "int2" | "smallserial" | "serial2" => Some("smallint"),
+        "integer" | "int" | "int4" | "serial" | "serial4" => Some("integer"),
+        "bigint" | "int8" | "bigserial" | "serial8" => Some("bigint"),
+        "real" | "float4" => Some("real"),
+        "double precision" | "float8" => Some("double precision"),
+        "numeric" | "decimal" => Some("numeric"),
+        "money" => Some("money"),
+        "character varying" | "varchar" | "character" | "char" | "text" => Some("text"),
+        "citext" => Some("citext"),
+        "bytea" => Some("bytea"),
+        "timestamp" | "timestamp without time zone" => Some("timestamp"),
+        "timestamp with time zone" | "timestamptz" => Some("timestamptz"),
+        "date" => Some("date"),
+        "time" | "time without time zone" => Some("time"),
+        "time with time zone" | "timetz" => Some("timetz"),
+        "interval" => Some("interval"),
+        "boolean" | "bool" => Some("boolean"),
+        "point" => Some("point"),
+        "line" => Some("line"),
+        "lseg" => Some("lseg"),
+        "box" => Some("box"),
+        "path" => Some("path"),
+        "polygon" => Some("polygon"),
+        "circle" => Some("circle"),
+        "cidr" => Some("cidr"),
+        "inet" => Some("inet"),
+        "macaddr" => Some("macaddr"),
+        "macaddr8" => Some("macaddr8"),
+        "bit" => Some("bit"),
+        "bit varying" | "varbit" => Some("varbit"),
+        "uuid" => Some("uuid"),
+        "json" => Some("json"),
+        "jsonb" => Some("jsonb"),
+        "xml" => Some("xml"),
+        "int4range" => Some("int4range"),
+        "int8range" => Some("int8range"),
+        "numrange" => Some("numrange"),
+        "tsrange" => Some("tsrange"),
+        "tstzrange" => Some("tstzrange"),
+        "daterange" => Some("daterange"),
+        _ => None,
+    };
+
+    if let Some(m) = mapped {
+        return Ok(m.to_string());
+    }
+    if is_safe_pg_type_expr(data_type.trim()) {
+        return Ok(data_type.trim().to_string());
+    }
+    Err(format!("Refused unsafe PostgreSQL column type cast: {}", data_type))
+}
+
+/// Resolve exact PostgreSQL cast types via `pg_catalog.format_type` for columns
+/// reported by `information_schema` as `USER-DEFINED` (enums/domains) or `ARRAY`.
+async fn resolve_pg_column_types(
+    pool: &sqlx::PgPool,
+    schema_name: &str,
+    table_name: &str,
+    columns: &[crate::models::ColumnInfo],
+) -> Result<Vec<String>, String> {
+    let needs_lookup = columns.iter().any(|c| {
+        let lower = c.data_type.to_ascii_lowercase();
+        lower == "user-defined" || lower == "array"
+    });
+    let mut formatted: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if needs_lookup {
+        if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+            "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) \
+             FROM pg_catalog.pg_attribute a \
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
+        )
+        .bind(schema_name)
+        .bind(table_name)
+        .fetch_all(pool)
+        .await
+        {
+            for (name, ty) in rows {
+                formatted.insert(name, ty);
+            }
+        }
     }
 
-    // Map common types - most can be cast directly from text
-    match dt.as_str() {
-        // Numeric types
-        "smallint" | "int2" => "smallint",
-        "integer" | "int" | "int4" => "integer",
-        "bigint" | "int8" => "bigint",
-        "real" | "float4" => "real",
-        "double precision" | "float8" => "double precision",
-        "numeric" | "decimal" => "numeric",
-        "smallserial" | "serial2" => "smallint",
-        "serial" | "serial4" => "integer",
-        "bigserial" | "serial8" => "bigint",
-
-        // Monetary
-        "money" => "money",
-
-        // Character types
-        "character varying" | "varchar" => "text",
-        "character" | "char" => "text",
-        "text" => "text",
-        "citext" => "citext",
-
-        // Binary
-        "bytea" => "bytea",
-
-        // Date/time types
-        "timestamp" | "timestamp without time zone" => "timestamp",
-        "timestamp with time zone" | "timestamptz" => "timestamptz",
-        "date" => "date",
-        "time" | "time without time zone" => "time",
-        "time with time zone" | "timetz" => "timetz",
-        "interval" => "interval",
-
-        // Boolean
-        "boolean" | "bool" => "boolean",
-
-        // Geometric types
-        "point" => "point",
-        "line" => "line",
-        "lseg" => "lseg",
-        "box" => "box",
-        "path" => "path",
-        "polygon" => "polygon",
-        "circle" => "circle",
-
-        // Network types
-        "cidr" => "cidr",
-        "inet" => "inet",
-        "macaddr" => "macaddr",
-        "macaddr8" => "macaddr8",
-
-        // Bit string types
-        "bit" => "bit",
-        "bit varying" | "varbit" => "varbit",
-
-        // UUID
-        "uuid" => "uuid",
-
-        // JSON types
-        "json" => "json",
-        "jsonb" => "jsonb",
-
-        // XML
-        "xml" => "xml",
-
-        // Range types
-        "int4range" => "int4range",
-        "int8range" => "int8range",
-        "numrange" => "numrange",
-        "tsrange" => "tsrange",
-        "tstzrange" => "tstzrange",
-        "daterange" => "daterange",
-
-        // For unknown types, use the original type and let PostgreSQL handle it
-        _ => data_type,
-    }
+    columns
+        .iter()
+        .map(|col| {
+            let lower = col.data_type.to_ascii_lowercase();
+            if lower == "user-defined" || lower == "array" {
+                if let Some(ty) = formatted.get(&col.name) {
+                    if is_safe_pg_type_expr(ty) {
+                        return Ok(ty.clone());
+                    }
+                    return Err(format!("Refused unsafe resolved type for column {}: {}", col.name, ty));
+                }
+            }
+            safe_pg_type_cast(&col.data_type)
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -389,7 +432,9 @@ pub async fn validate_csv_for_import(
         .map_err(|e| format!("Failed to get table columns: {}", e))?;
 
     let table_columns: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-    validate_csv_against(table_columns, &file_path, has_headers)
+    tokio::task::spawn_blocking(move || validate_csv_against(table_columns, &file_path, has_headers))
+        .await
+        .map_err(|e| format!("CSV validation failed: {}", e))?
 }
 
 /// The CSV half of `validate_csv_for_import`, for any engine: read the file
@@ -553,35 +598,110 @@ pub async fn import_csv(
     let num_columns = columns.len();
     let column_names: Vec<String> = columns.iter().map(|c| format!("\"{}\"", escape_identifier(&c.name))).collect();
     let column_list = column_names.join(", ");
+    let cast_types = resolve_pg_column_types(&pool, &options.schema_name, &options.table_name, &columns).await?;
 
-    // Build parameterized placeholders with type casts ($1::type, $2::type, ...)
-    // This allows PostgreSQL to convert text values from CSV to the appropriate column types
-    let placeholders: Vec<String> = columns.iter().enumerate().map(|(i, col)| {
-        let pg_type = map_data_type_for_cast(&col.data_type);
-        format!("${}::{}", i + 1, pg_type)
-    }).collect();
-    let placeholder_list = placeholders.join(", ");
-
-    // Build the INSERT statement with parameters
-    let insert_sql = format!(
-        "INSERT INTO \"{}\".\"{}\" ({}) VALUES ({})",
+    let table_ref = format!(
+        "\"{}\".\"{}\"",
         escape_identifier(&options.schema_name),
-        escape_identifier(&options.table_name),
-        column_list,
-        placeholder_list
+        escape_identifier(&options.table_name)
     );
-
-    // Open the CSV file, past its byte-order mark and in its encoding.
-    let source = open_csv_source(&options.file_path, &options.csv)?;
-
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(options.has_headers)
-        .delimiter(options.csv.delimiter_byte())
-        .quote(options.csv.quote_byte())
-        .from_reader(source);
+    let build_insert_sql = |row_count: usize| -> String {
+        let mut values_sql = Vec::with_capacity(row_count);
+        for r in 0..row_count {
+            let base = r * num_columns;
+            let row_ph: Vec<String> = cast_types
+                .iter()
+                .enumerate()
+                .map(|(i, pg_type)| format!("${}::{}", base + i + 1, pg_type))
+                .collect();
+            values_sql.push(format!("({})", row_ph.join(", ")));
+        }
+        format!("INSERT INTO {} ({}) VALUES {}", table_ref, column_list, values_sql.join(", "))
+    };
 
     let skipping = options.on_error == ImportErrorPolicy::SkipRow;
     let commit_every = options.commit_every;
+    let insert_batch_rows = (60_000usize / num_columns.max(1)).clamp(1, 250);
+    let file_path = options.file_path.clone();
+    let has_headers = options.has_headers;
+    let csv_dialect = options.csv.clone();
+
+    enum ReaderMsg {
+        Rows(Vec<(u64, Vec<Option<String>>)>),
+        Skipped { message: String },
+        Fatal(String),
+    }
+
+    let (tx_chan, mut rx_chan) = tokio::sync::mpsc::channel::<ReaderMsg>(8);
+    let reader_task = tokio::task::spawn_blocking(move || {
+        let source = match open_csv_source(&file_path, &csv_dialect) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx_chan.blocking_send(ReaderMsg::Fatal(e));
+                return;
+            }
+        };
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(has_headers)
+            .delimiter(csv_dialect.delimiter_byte())
+            .quote(csv_dialect.quote_byte())
+            .from_reader(source);
+
+        let mut chunk: Vec<(u64, Vec<Option<String>>)> = Vec::with_capacity(insert_batch_rows);
+        let mut row_number: u64 = 0;
+
+        for result in reader.records() {
+            row_number += 1;
+            let record = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    if !skipping {
+                        let _ = tx_chan.blocking_send(ReaderMsg::Fatal(format!("Failed to read CSV row: {}", e)));
+                        return;
+                    }
+                    if tx_chan.blocking_send(ReaderMsg::Skipped { message: format!("Row {}: {}", row_number, e) }).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            if record.len() != num_columns {
+                if !skipping {
+                    let _ = tx_chan.blocking_send(ReaderMsg::Fatal(format!(
+                        "CSV row has {} columns but table has {} columns",
+                        record.len(),
+                        num_columns
+                    )));
+                    return;
+                }
+                if tx_chan.blocking_send(ReaderMsg::Skipped {
+                    message: format!(
+                        "Row {}: CSV row has {} columns but table has {} columns",
+                        row_number,
+                        record.len(),
+                        num_columns
+                    ),
+                }).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let values: Vec<Option<String>> = record
+                .iter()
+                .map(|v| if v == csv_dialect.null_literal { None } else { Some(v.to_string()) })
+                .collect();
+            chunk.push((row_number, values));
+            if chunk.len() >= insert_batch_rows {
+                let full = std::mem::replace(&mut chunk, Vec::with_capacity(insert_batch_rows));
+                if tx_chan.blocking_send(ReaderMsg::Rows(full)).is_err() {
+                    return;
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            let _ = tx_chan.blocking_send(ReaderMsg::Rows(chunk));
+        }
+    });
 
     // Begin a transaction
     let mut tx = pool.begin().await.map_err(|e| format!("Failed to begin transaction: {}", e))?;
@@ -591,9 +711,8 @@ pub async fn import_csv(
     let mut committed_batches: u64 = 0;
     let mut rows_since_commit: u32 = 0;
     let mut errors: Vec<String> = Vec::new();
-    let mut row_number: u64 = 0;
+    let single_row_sql = build_insert_sql(1);
 
-    /// Keeps `errors` a sample rather than a transcript.
     macro_rules! record_error {
         ($errors:expr, $message:expr) => {
             if $errors.len() < MAX_REPORTED_IMPORT_ERRORS {
@@ -602,99 +721,130 @@ pub async fn import_csv(
         };
     }
 
-    for result in reader.records() {
-        row_number += 1;
-
-        let record = match result {
-            Ok(record) => record,
-            Err(e) => {
-                let message = format!("Row {}: {}", row_number, e);
-                if !skipping {
-                    tx.rollback().await.ok();
-                    return Err(format!("Failed to read CSV row: {}", e));
-                }
+    while let Some(msg) = rx_chan.recv().await {
+        match msg {
+            ReaderMsg::Fatal(err) => {
+                tx.rollback().await.ok();
+                drop(rx_chan);
+                let _ = reader_task.await;
+                return Err(err);
+            }
+            ReaderMsg::Skipped { message } => {
                 rows_skipped += 1;
                 record_error!(errors, message);
-                continue;
             }
-        };
+            ReaderMsg::Rows(batch) => {
+                let sub_limit = if commit_every > 0 {
+                    let remaining = (commit_every.saturating_sub(rows_since_commit)).max(1) as usize;
+                    remaining.min(batch.len())
+                } else {
+                    batch.len()
+                };
+                let mut offset = 0usize;
+                while offset < batch.len() {
+                    let end = if commit_every > 0 {
+                        let remaining = commit_every.saturating_sub(rows_since_commit).max(1) as usize;
+                        (offset + remaining).min(batch.len())
+                    } else {
+                        (offset + sub_limit).min(batch.len())
+                    };
+                    let slice = &batch[offset..end];
+                    offset = end;
 
-        // Verify column count matches
-        if record.len() != num_columns {
-            let message = format!(
-                "Row {}: CSV row has {} columns but table has {} columns",
-                row_number,
-                record.len(),
-                num_columns
-            );
-            if !skipping {
-                tx.rollback().await.ok();
-                return Err(format!(
-                    "CSV row has {} columns but table has {} columns",
-                    record.len(),
-                    num_columns
-                ));
-            }
-            rows_skipped += 1;
-            record_error!(errors, message);
-            continue;
-        }
+                    let batch_sql = if slice.len() == 1 {
+                        single_row_sql.clone()
+                    } else {
+                        build_insert_sql(slice.len())
+                    };
 
-        // Under skipRow every row runs inside its own savepoint, so a failure
-        // rolls back that row alone and leaves the transaction usable. Under
-        // abort there is nothing to roll back to, and no savepoint is taken.
-        if skipping {
-            sqlx::query("SAVEPOINT pharos_import_row")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("Failed to set savepoint: {}", e))?;
-        }
+                    if skipping {
+                        sqlx::query("SAVEPOINT pharos_import_batch")
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| format!("Failed to set savepoint: {}", e))?;
+                    }
 
-        // Build query with bound parameters
-        let mut query = sqlx::query(&insert_sql);
+                    let mut query = sqlx::query(&batch_sql);
+                    for (_, row) in slice {
+                        for cell in row {
+                            query = query.bind(cell.as_deref());
+                        }
+                    }
 
-        for value in record.iter() {
-            if value == options.csv.null_literal {
-                query = query.bind(None::<String>);
-            } else {
-                query = query.bind(value);
-            }
-        }
+                    match query.execute(&mut *tx).await {
+                        Ok(_) => {
+                            if skipping {
+                                sqlx::query("RELEASE SAVEPOINT pharos_import_batch")
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(|e| format!("Failed to release savepoint: {}", e))?;
+                            }
+                            let count = slice.len() as u64;
+                            rows_imported += count;
+                            rows_since_commit += slice.len() as u32;
+                            progress.store(rows_imported, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(batch_err) => {
+                            if !skipping {
+                                tx.rollback().await.ok();
+                                drop(rx_chan);
+                                let _ = reader_task.await;
+                                return Err(format!("Failed to insert row {}: {}", rows_imported + 1, batch_err));
+                            }
+                            sqlx::query("ROLLBACK TO SAVEPOINT pharos_import_batch")
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(|e| format!("Failed to roll back to savepoint: {}", e))?;
+                            sqlx::query("RELEASE SAVEPOINT pharos_import_batch")
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(|e| format!("Failed to release savepoint: {}", e))?;
 
-        match query.execute(&mut *tx).await {
-            Ok(_) => {
-                if skipping {
-                    sqlx::query("RELEASE SAVEPOINT pharos_import_row")
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| format!("Failed to release savepoint: {}", e))?;
+                            // Fall back to row-by-row for the failing batch so valid rows still import.
+                            for (row_number, row) in slice {
+                                sqlx::query("SAVEPOINT pharos_import_row")
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(|e| format!("Failed to set savepoint: {}", e))?;
+                                let mut row_q = sqlx::query(&single_row_sql);
+                                for cell in row {
+                                    row_q = row_q.bind(cell.as_deref());
+                                }
+                                match row_q.execute(&mut *tx).await {
+                                    Ok(_) => {
+                                        sqlx::query("RELEASE SAVEPOINT pharos_import_row")
+                                            .execute(&mut *tx)
+                                            .await
+                                            .map_err(|e| format!("Failed to release savepoint: {}", e))?;
+                                        rows_imported += 1;
+                                        rows_since_commit += 1;
+                                        progress.store(rows_imported, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    Err(row_err) => {
+                                        sqlx::query("ROLLBACK TO SAVEPOINT pharos_import_row")
+                                            .execute(&mut *tx)
+                                            .await
+                                            .map_err(|e| format!("Failed to roll back to savepoint: {}", e))?;
+                                        rows_skipped += 1;
+                                        record_error!(errors, format!("Row {}: {}", row_number, row_err));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if commit_every > 0 && rows_since_commit >= commit_every {
+                        tx.commit().await.map_err(|e| format!("Failed to commit transaction: {}", e))?;
+                        committed_batches += 1;
+                        rows_since_commit = 0;
+                        tx = pool.begin().await.map_err(|e| format!("Failed to begin transaction: {}", e))?;
+                    }
                 }
-                rows_imported += 1;
-                rows_since_commit += 1;
-                progress.store(rows_imported, std::sync::atomic::Ordering::Relaxed);
             }
-            Err(e) => {
-                if !skipping {
-                    return Err(format!("Failed to insert row {}: {}", rows_imported + 1, e));
-                }
-                sqlx::query("ROLLBACK TO SAVEPOINT pharos_import_row")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| format!("Failed to roll back to savepoint: {}", e))?;
-                rows_skipped += 1;
-                record_error!(errors, format!("Row {}: {}", row_number, e));
-            }
-        }
-
-        // A batch ceiling means the rows before a later failure are already
-        // on the server, which is the whole point of asking for one.
-        if commit_every > 0 && rows_since_commit >= commit_every {
-            tx.commit().await.map_err(|e| format!("Failed to commit transaction: {}", e))?;
-            committed_batches += 1;
-            rows_since_commit = 0;
-            tx = pool.begin().await.map_err(|e| format!("Failed to begin transaction: {}", e))?;
         }
     }
+
+    let _ = reader_task.await;
 
     // Commit transaction
     tx.commit().await.map_err(|e| format!("Failed to commit transaction: {}", e))?;
@@ -897,7 +1047,7 @@ pub async fn export_results(
     validate_file_path(&options.file_path)?;
 
     let mut workbook = rust_xlsxwriter::Workbook::new();
-    let worksheet = workbook.add_worksheet();
+    let worksheet = workbook.add_worksheet_with_constant_memory();
 
     // Write headers
     for (col_idx, col) in options.columns.iter().enumerate() {
@@ -1024,12 +1174,23 @@ async fn stream_export(
 
 // MARK: - Safe export writes
 
-/// Where an export writes before it is complete: a hidden file beside the
-/// target (same folder, so the final rename stays on one volume).
+/// Where an export writes before it is complete: a hidden, uniquely named file
+/// beside the target (same folder, so the final rename stays on one volume).
 fn export_temp_path(target: &str) -> std::path::PathBuf {
     let path = std::path::Path::new(target);
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "export".into());
-    path.with_file_name(format!(".{}.pharos-export", name))
+    path.with_file_name(format!(".{}.{}.pharos-export", name, uuid::Uuid::new_v4()))
+}
+
+fn create_private_file(path: &str) -> Result<File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|e| format!("Failed to create file: {}", e))
 }
 
 /// Put a finished export in place, or take a failed one away. A failed or
@@ -1089,8 +1250,7 @@ async fn stream_export_into(
     // Column metadata (populated from first batch)
     let mut col_names: Vec<String> = Vec::new();
 
-    let file = File::create(file_path)
-        .map_err(|e| format!("Failed to create file: {}", e))?;
+    let file = create_private_file(file_path)?;
     let mut writer = BufWriter::new(file);
 
     // JSON format: manually write array structure
@@ -1099,192 +1259,217 @@ async fn stream_export_into(
         writer.write_all(b"[\n").map_err(|e| format!("Failed to write: {}", e))?;
     }
 
-    // XLSX: build workbook in memory
+    // XLSX: stream rows using constant-memory worksheet
     let is_xlsx = matches!(format, ExportFormat::Xlsx);
-    let mut workbook = if is_xlsx { Some(rust_xlsxwriter::Workbook::new()) } else { None };
+    let mut workbook = if is_xlsx {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        wb.add_worksheet_with_constant_memory();
+        Some(wb)
+    } else {
+        None
+    };
     let xlsx_header_offset: u32 = if include_headers { 1 } else { 0 };
 
-    loop {
-        let wrapped_sql = format!(
-            "SELECT * FROM ({}) AS _pharos_export LIMIT {} OFFSET {}",
-            base_sql, batch_size, offset
-        );
-
-        let mut stream = sqlx::query(&wrapped_sql).fetch(&mut *conn);
-        let mut batch: Vec<sqlx::postgres::PgRow> = Vec::with_capacity(batch_size as usize);
-
-        while let Some(row_result) = stream.next().await {
-            match row_result {
-                Ok(row) => batch.push(row),
-                Err(e) => {
-                    drop(stream);
-                    return Err(format!("Failed to fetch rows: {}", e));
-                }
-            }
-        }
-        drop(stream);
-
-        if batch.is_empty() {
-            break;
-        }
-
-        // Populate column metadata from first batch
-        if col_names.is_empty() {
-            for col in batch[0].columns() {
-                col_names.push(col.name().to_string());
-            }
-        }
-
-        let batch_len = batch.len() as u64;
-
-        // Write batch based on format
-        match format {
-            ExportFormat::Csv | ExportFormat::Tsv => {
-                // A .tsv file is tab-separated by definition, so the
-                // delimiter is not the dialect's to change there. Quoting,
-                // the NULL literal and the encoding still are.
-                let delimiter = match format {
-                    ExportFormat::Tsv => b'\t',
-                    _ => dialect.delimiter_byte(),
-                };
-                if !bom_written {
-                    writer.write_all(encoding_bom(dialect.encoding))
-                        .map_err(|e| format!("Failed to write: {}", e))?;
-                    bom_written = true;
-                }
-                // Header and rows go through ONE pure function, so the bytes
-                // a test asserts on are the bytes the file gets.
-                let mut records: Vec<Vec<String>> = Vec::with_capacity(batch.len() + 1);
-                if !headers_written && include_headers {
-                    records.push(col_names.clone());
-                    headers_written = true;
-                }
-                for row in &batch {
-                    records.push(row.columns().iter().enumerate()
-                        .map(|(i, col)| {
-                            extract_text_value(row, i, &col.type_info().to_string(),
-                                               &dialect.null_literal)
-                        })
-                        .collect());
-                }
-                let encoded = csv_chunk_bytes(&records, delimiter, dialect,
-                                              &mut characters_substituted)?;
-                writer.write_all(&encoded)
-                    .map_err(|e| format!("Failed to write row: {}", e))?;
-            }
-            ExportFormat::Json => {
-                for (i, row) in batch.iter().enumerate() {
-                    if total_exported > 0 || i > 0 {
-                        writer.write_all(b",\n").map_err(|e| format!("Failed to write: {}", e))?;
-                    }
-                    let obj = row_to_json_object(row, true);
-                    let json_str = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
-                        .map_err(|e| format!("Failed to serialize: {}", e))?;
-                    writer.write_all(json_str.as_bytes())
-                        .map_err(|e| format!("Failed to write: {}", e))?;
-                }
-            }
-            ExportFormat::JsonLines => {
-                for row in &batch {
-                    let obj = row_to_json_object(row, true);
-                    let line = serde_json::to_string(&serde_json::Value::Object(obj))
-                        .map_err(|e| format!("Failed to serialize: {}", e))?;
-                    writeln!(writer, "{}", line).map_err(|e| format!("Failed to write: {}", e))?;
-                }
-            }
-            ExportFormat::SqlInsert => {
-                if !headers_written {
-                    headers_written = true;
-                }
-                let col_list: String = col_names.iter()
-                    .map(|n| format!("\"{}\"", escape_identifier(n)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                for row in &batch {
-                    let values: Vec<String> = row.columns().iter().enumerate()
-                        .map(|(i, col)| {
-                            let type_name = col.type_info().to_string();
-                            let text = extract_text_value(row, i, &type_name, "NULL");
-                            if text == "NULL" {
-                                "NULL".to_string()
-                            } else {
-                                format_sql_value(&text, &type_name)
-                            }
-                        })
-                        .collect();
-                    writeln!(writer, "INSERT INTO {} ({}) VALUES ({});",
-                        sql_insert_target, col_list, values.join(", "))
-                        .map_err(|e| format!("Failed to write: {}", e))?;
-                }
-            }
-            ExportFormat::Markdown => {
-                if !headers_written {
-                    writeln!(writer, "| {} |", col_names.join(" | "))
-                        .map_err(|e| format!("Failed to write: {}", e))?;
-                    let sep: Vec<&str> = col_names.iter().map(|_| "---").collect();
-                    writeln!(writer, "| {} |", sep.join(" | "))
-                        .map_err(|e| format!("Failed to write: {}", e))?;
-                    headers_written = true;
-                }
-                for row in &batch {
-                    let values: Vec<String> = row.columns().iter().enumerate()
-                        .map(|(i, col)| {
-                            let text = extract_text_value(row, i, &col.type_info().to_string(), null_text(null_as_empty));
-                            text.replace('|', "\\|")
-                        })
-                        .collect();
-                    writeln!(writer, "| {} |", values.join(" | "))
-                        .map_err(|e| format!("Failed to write: {}", e))?;
-                }
-            }
-            ExportFormat::Xlsx => {
-                if let Some(ref mut wb) = workbook {
-                    let worksheet = wb.worksheet_from_index(0)
-                        .map_err(|e| format!("Failed to get worksheet: {}", e))?;
-                    if !headers_written && include_headers {
-                        for (col_idx, name) in col_names.iter().enumerate() {
-                            worksheet.write_string(0, col_idx as u16, name)
-                                .map_err(|e| format!("Failed to write header: {}", e))?;
-                        }
-                        headers_written = true;
-                    }
-                    let row_start = (total_exported as u32) + xlsx_header_offset;
-                    for (row_idx, row) in batch.iter().enumerate() {
-                        for (col_idx, col) in row.columns().iter().enumerate() {
-                            let type_name = col.type_info().to_string();
-                            write_xlsx_cell(
-                                worksheet,
-                                row_start + (row_idx as u32),
-                                col_idx as u16,
-                                row,
-                                col_idx,
-                                &type_name,
-                                null_as_empty,
-                            ).map_err(|e| format!("Failed to write cell: {}", e))?;
-                        }
-                    }
-                }
-            }
-        }
-
-        total_exported += batch_len;
-        offset += batch_len as i64;
-
-        // Report progress
-        if let Some(ref cb) = progress_callback {
-            cb(total_exported, false);
-        }
-        // A stop between batches (D9 phase 2): the batch in flight finishes,
-        // then the export ends and its temp file goes (finish_export).
-        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Err(crate::commands::query::QUERY_CANCELLED.to_string());
-        }
-
-        // If batch was smaller than limit, we've reached the end
-        if batch_len < batch_size as u64 {
-            break;
+    // Prefer a repeatable-read NO SCROLL cursor for O(N) consistent exports;
+    // fall back to LIMIT/OFFSET on non-PostgreSQL servers (e.g. ClickHouse).
+    let mut use_cursor = false;
+    if sqlx::raw_sql("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *conn)
+        .await
+        .is_ok()
+    {
+        let declare_sql = format!("DECLARE _pharos_export NO SCROLL CURSOR FOR {}", base_sql);
+        if sqlx::raw_sql(&declare_sql).execute(&mut *conn).await.is_ok() {
+            use_cursor = true;
+        } else {
+            let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
         }
     }
+
+    let loop_result: Result<(), String> = async {
+        loop {
+            let batch_sql = if use_cursor {
+                format!("FETCH FORWARD {} FROM _pharos_export", batch_size)
+            } else {
+                format!(
+                    "SELECT * FROM ({}) AS _pharos_export LIMIT {} OFFSET {}",
+                    base_sql, batch_size, offset
+                )
+            };
+
+            let mut stream = sqlx::raw_sql(&batch_sql).fetch(&mut *conn);
+            let mut batch: Vec<sqlx::postgres::PgRow> = Vec::with_capacity(batch_size.min(4096) as usize);
+
+            while let Some(row_result) = stream.next().await {
+                match row_result {
+                    Ok(row) => batch.push(row),
+                    Err(e) => {
+                        drop(stream);
+                        return Err(format!("Failed to fetch rows: {}", e));
+                    }
+                }
+            }
+            drop(stream);
+
+            if batch.is_empty() {
+                break;
+            }
+
+            // Populate column metadata from first batch
+            if col_names.is_empty() {
+                for col in batch[0].columns() {
+                    col_names.push(col.name().to_string());
+                }
+            }
+
+            let batch_len = batch.len() as u64;
+
+            // Write batch based on format
+            match format {
+                ExportFormat::Csv | ExportFormat::Tsv => {
+                    let delimiter = match format {
+                        ExportFormat::Tsv => b'\t',
+                        _ => dialect.delimiter_byte(),
+                    };
+                    if !bom_written {
+                        writer.write_all(encoding_bom(dialect.encoding))
+                            .map_err(|e| format!("Failed to write: {}", e))?;
+                        bom_written = true;
+                    }
+                    let mut records: Vec<Vec<String>> = Vec::with_capacity(batch.len() + 1);
+                    if !headers_written && include_headers {
+                        records.push(col_names.clone());
+                        headers_written = true;
+                    }
+                    for row in &batch {
+                        records.push(row.columns().iter().enumerate()
+                            .map(|(i, col)| {
+                                extract_text_value(row, i, &col.type_info().to_string(),
+                                                   &dialect.null_literal)
+                            })
+                            .collect());
+                    }
+                    let encoded = csv_chunk_bytes(&records, delimiter, dialect,
+                                                  &mut characters_substituted)?;
+                    writer.write_all(&encoded)
+                        .map_err(|e| format!("Failed to write row: {}", e))?;
+                }
+                ExportFormat::Json => {
+                    for (i, row) in batch.iter().enumerate() {
+                        if total_exported > 0 || i > 0 {
+                            writer.write_all(b",\n").map_err(|e| format!("Failed to write: {}", e))?;
+                        }
+                        let obj = row_to_json_object(row, true);
+                        let json_str = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+                            .map_err(|e| format!("Failed to serialize: {}", e))?;
+                        writer.write_all(json_str.as_bytes())
+                            .map_err(|e| format!("Failed to write: {}", e))?;
+                    }
+                }
+                ExportFormat::JsonLines => {
+                    for row in &batch {
+                        let obj = row_to_json_object(row, true);
+                        let line = serde_json::to_string(&serde_json::Value::Object(obj))
+                            .map_err(|e| format!("Failed to serialize: {}", e))?;
+                        writeln!(writer, "{}", line).map_err(|e| format!("Failed to write: {}", e))?;
+                    }
+                }
+                ExportFormat::SqlInsert => {
+                    if !headers_written {
+                        headers_written = true;
+                    }
+                    let col_list: String = col_names.iter()
+                        .map(|n| format!("\"{}\"", escape_identifier(n)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    for row in &batch {
+                        let values: Vec<String> = row.columns().iter().enumerate()
+                            .map(|(i, col)| {
+                                let type_name = col.type_info().to_string();
+                                match extract_optional_text_value(row, i, &type_name) {
+                                    None => "NULL".to_string(),
+                                    Some(text) => format_sql_value(&text, &type_name),
+                                }
+                            })
+                            .collect();
+                        writeln!(writer, "INSERT INTO {} ({}) VALUES ({});",
+                            sql_insert_target, col_list, values.join(", "))
+                            .map_err(|e| format!("Failed to write: {}", e))?;
+                    }
+                }
+                ExportFormat::Markdown => {
+                    if !headers_written {
+                        writeln!(writer, "| {} |", col_names.join(" | "))
+                            .map_err(|e| format!("Failed to write: {}", e))?;
+                        let sep: Vec<&str> = col_names.iter().map(|_| "---").collect();
+                        writeln!(writer, "| {} |", sep.join(" | "))
+                            .map_err(|e| format!("Failed to write: {}", e))?;
+                        headers_written = true;
+                    }
+                    for row in &batch {
+                        let values: Vec<String> = row.columns().iter().enumerate()
+                            .map(|(i, col)| {
+                                let text = extract_text_value(row, i, &col.type_info().to_string(), null_text(null_as_empty));
+                                text.replace('|', "\\|")
+                            })
+                            .collect();
+                        writeln!(writer, "| {} |", values.join(" | "))
+                            .map_err(|e| format!("Failed to write: {}", e))?;
+                    }
+                }
+                ExportFormat::Xlsx => {
+                    if let Some(ref mut wb) = workbook {
+                        let worksheet = wb.worksheet_from_index(0)
+                            .map_err(|e| format!("Failed to get worksheet: {}", e))?;
+                        if !headers_written && include_headers {
+                            for (col_idx, name) in col_names.iter().enumerate() {
+                                worksheet.write_string(0, col_idx as u16, name)
+                                    .map_err(|e| format!("Failed to write header: {}", e))?;
+                            }
+                            headers_written = true;
+                        }
+                        let row_start = (total_exported as u32) + xlsx_header_offset;
+                        for (row_idx, row) in batch.iter().enumerate() {
+                            for (col_idx, col) in row.columns().iter().enumerate() {
+                                let type_name = col.type_info().to_string();
+                                write_xlsx_cell(
+                                    worksheet,
+                                    row_start + (row_idx as u32),
+                                    col_idx as u16,
+                                    row,
+                                    col_idx,
+                                    &type_name,
+                                    null_as_empty,
+                                ).map_err(|e| format!("Failed to write cell: {}", e))?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            total_exported += batch_len;
+            offset += batch_len as i64;
+
+            if let Some(ref cb) = progress_callback {
+                cb(total_exported, false);
+            }
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(crate::commands::query::QUERY_CANCELLED.to_string());
+            }
+
+            if batch_len < batch_size as u64 {
+                break;
+            }
+        }
+        Ok(())
+    }.await;
+
+    if use_cursor {
+        let _ = sqlx::raw_sql("CLOSE _pharos_export").execute(&mut *conn).await;
+        let finish_tx = if loop_result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        let _ = sqlx::raw_sql(finish_tx).execute(&mut *conn).await;
+    }
+    loop_result?;
 
     // Finalize format-specific writes
     if is_json {
@@ -1360,10 +1545,16 @@ fn write_text_pages_into(
     let mut names: Vec<String> = Vec::new();
     let mut headers_written = false;
 
-    let file = File::create(file_path).map_err(|e| format!("Failed to create file: {}", e))?;
+    let file = create_private_file(file_path)?;
     let mut writer = BufWriter::new(file);
     let w = |r: std::io::Result<()>| r.map_err(|e| format!("Failed to write: {}", e));
-    let mut workbook = if matches!(format, ExportFormat::Xlsx) { Some(rust_xlsxwriter::Workbook::new()) } else { None };
+    let mut workbook = if matches!(format, ExportFormat::Xlsx) {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        wb.add_worksheet_with_constant_memory();
+        Some(wb)
+    } else {
+        None
+    };
     let xlsx_offset: u32 = if include_headers { 1 } else { 0 };
     match format {
         ExportFormat::Json => w(writer.write_all(b"[\n"))?,
@@ -1565,123 +1756,59 @@ pub(crate) fn escape_identifier(name: &str) -> String {
     name.replace('"', "\"\"")
 }
 
-/// Extract a value from a row as a text string (used by all text-based export formats)
-fn extract_text_value(row: &sqlx::postgres::PgRow, index: usize, type_name: &str, null_text: &str) -> String {
+/// Extract a value from a row as `Option<String>` so SQL `NULL` stays distinct
+/// from a literal text value `"NULL"`.
+fn extract_optional_text_value(row: &sqlx::postgres::PgRow, index: usize, type_name: &str) -> Option<String> {
     let upper_type = type_name.to_uppercase();
-
-    // Helper for NULL handling
-    let null_string = || null_text.to_string();
-
-    // Try to extract based on type (simplified version of query.rs extract_value)
     match upper_type.as_str() {
         "INT2" | "SMALLINT" => {
-            if let Ok(v) = row.try_get::<Option<i16>, _>(index) {
-                return match v {
-                    Some(n) => n.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<i16>, _>(index) { return v.map(|n| n.to_string()); }
         }
         "INT4" | "INTEGER" | "SERIAL" => {
-            if let Ok(v) = row.try_get::<Option<i32>, _>(index) {
-                return match v {
-                    Some(n) => n.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<i32>, _>(index) { return v.map(|n| n.to_string()); }
         }
         "INT8" | "BIGINT" | "BIGSERIAL" => {
-            if let Ok(v) = row.try_get::<Option<i64>, _>(index) {
-                return match v {
-                    Some(n) => n.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<i64>, _>(index) { return v.map(|n| n.to_string()); }
         }
         "FLOAT4" | "REAL" => {
-            if let Ok(v) = row.try_get::<Option<f32>, _>(index) {
-                return match v {
-                    Some(n) => n.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<f32>, _>(index) { return v.map(|n| n.to_string()); }
         }
         "FLOAT8" | "DOUBLE PRECISION" => {
-            if let Ok(v) = row.try_get::<Option<f64>, _>(index) {
-                return match v {
-                    Some(n) => n.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<f64>, _>(index) { return v.map(|n| n.to_string()); }
         }
         "NUMERIC" | "DECIMAL" => {
-            if let Ok(v) = row.try_get::<Option<rust_decimal::Decimal>, _>(index) {
-                return match v {
-                    Some(d) => d.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<rust_decimal::Decimal>, _>(index) { return v.map(|d| d.to_string()); }
         }
         "BOOL" | "BOOLEAN" => {
-            if let Ok(v) = row.try_get::<Option<bool>, _>(index) {
-                return match v {
-                    Some(b) => b.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<bool>, _>(index) { return v.map(|b| b.to_string()); }
         }
         "UUID" => {
-            if let Ok(v) = row.try_get::<Option<uuid::Uuid>, _>(index) {
-                return match v {
-                    Some(u) => u.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<uuid::Uuid>, _>(index) { return v.map(|u| u.to_string()); }
         }
         "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => {
             if let Ok(v) = row.try_get::<Option<chrono::NaiveDateTime>, _>(index) {
-                return match v {
-                    Some(dt) => dt.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
-                    None => null_string(),
-                };
+                return v.map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.f").to_string());
             }
         }
         "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => {
             if let Ok(v) = row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(index) {
-                return match v {
-                    Some(dt) => dt.to_rfc3339(),
-                    None => null_string(),
-                };
+                return v.map(|dt| dt.to_rfc3339());
             }
         }
         "DATE" => {
-            if let Ok(v) = row.try_get::<Option<chrono::NaiveDate>, _>(index) {
-                return match v {
-                    Some(d) => d.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<chrono::NaiveDate>, _>(index) { return v.map(|d| d.to_string()); }
         }
         "JSON" | "JSONB" => {
-            if let Ok(v) = row.try_get::<Option<serde_json::Value>, _>(index) {
-                return match v {
-                    Some(j) => j.to_string(),
-                    None => null_string(),
-                };
-            }
+            if let Ok(v) = row.try_get::<Option<serde_json::Value>, _>(index) { return v.map(|j| j.to_string()); }
         }
         _ => {}
     }
+    row.try_get::<Option<String>, _>(index).ok().flatten()
+}
 
-    // Fallback: try to get as string
-    if let Ok(v) = row.try_get::<Option<String>, _>(index) {
-        return match v {
-            Some(s) => s,
-            None => null_string(),
-        };
-    }
-
-    null_string()
+/// Extract a value from a row as a text string (used by all text-based export formats)
+fn extract_text_value(row: &sqlx::postgres::PgRow, index: usize, type_name: &str, null_text: &str) -> String {
+    extract_optional_text_value(row, index, type_name).unwrap_or_else(|| null_text.to_string())
 }
 
 /// Convert a PgRow into a JSON object (used by JSON and JSONL export formats)
@@ -1729,18 +1856,63 @@ fn text_to_json_value(text: &str, type_name: &str) -> serde_json::Value {
 }
 
 /// Format a text value as a SQL literal
+fn is_safe_numeric_literal(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        digits += 1;
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            digits += 1;
+            i += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut exp_digits = 0;
+        while i < b.len() && b[i].is_ascii_digit() {
+            exp_digits += 1;
+            i += 1;
+        }
+        if exp_digits == 0 {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
 fn format_sql_value(text: &str, type_name: &str) -> String {
     let upper = type_name.to_uppercase();
     match upper.as_str() {
         "INT2" | "SMALLINT" | "INT4" | "INTEGER" | "SERIAL" | "INT8" | "BIGINT" | "BIGSERIAL"
-        | "FLOAT4" | "REAL" | "FLOAT8" | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL" => {
+        | "FLOAT4" | "REAL" | "FLOAT8" | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL"
+            if is_safe_numeric_literal(text) =>
+        {
             text.to_string()
         }
-        "BOOL" | "BOOLEAN" => {
+        "BOOL" | "BOOLEAN"
+            if matches!(text.to_ascii_lowercase().as_str(), "true" | "false" | "t" | "f" | "1" | "0") =>
+        {
             text.to_string()
         }
         _ => {
-            // Escape single quotes for SQL string literals
+            // Escape single quotes for SQL string literals (including NaN/Infinity/hostile values).
             format!("'{}'", text.replace('\'', "''"))
         }
     }
@@ -2705,7 +2877,13 @@ mod safe_write_tests {
             .unwrap_err();
         assert!(err.ends_with("The existing file was not changed."), "{err}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old contents\n", "the earlier export survives");
-        assert!(!export_temp_path(&target_s).exists(), "no temporary file is left");
+        let no_leftover_temps = || {
+            !std::fs::read_dir(&d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().ends_with(".pharos-export"))
+        };
+        assert!(no_leftover_temps(), "no temporary file is left");
 
         let mut served = false;
         let ok = |_o: i64, _l: i64| -> Result<TextPage, String> {
@@ -2713,7 +2891,7 @@ mod safe_write_tests {
         };
         write_text_pages(ok, &target_s, &ExportFormat::Csv, "t", true, true, &CsvDialect::default(), 10, None).unwrap();
         assert!(std::fs::read_to_string(&target).unwrap().starts_with("a"), "the new export is in place");
-        assert!(!export_temp_path(&target_s).exists());
+        assert!(no_leftover_temps(), "no temporary file is left");
 
         let fresh = d.join("new.csv").to_string_lossy().to_string();
         let err = write_text_pages(|_, _| Err("boom".into()), &fresh, &ExportFormat::Csv, "t", true, true,

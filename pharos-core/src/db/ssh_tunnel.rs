@@ -264,6 +264,45 @@ pub fn ssh_target(cfg: &SshTunnelConfig) -> String {
     }
 }
 
+/// Validate tunnel fields before invoking `/usr/bin/ssh`, preventing option
+/// injection via leading `-`, whitespace, or control characters.
+pub(crate) fn validate_tunnel_config(cfg: &SshTunnelConfig) -> Result<(), String> {
+    validate_tunnel_config_with_target(cfg, None)
+}
+
+fn has_unsafe_ssh_value(s: &str, allow_space: bool) -> bool {
+    s.starts_with('-')
+        || s.bytes().any(|b| {
+            b < 0x20 || b == 0x7f || (!allow_space && b.is_ascii_whitespace())
+        })
+}
+
+fn validate_tunnel_config_with_target(
+    cfg: &SshTunnelConfig,
+    db_host: Option<&str>,
+) -> Result<(), String> {
+    let host = cfg.host.trim();
+    if host.is_empty() || host != cfg.host || has_unsafe_ssh_value(host, false) {
+        return Err("Invalid SSH tunnel host: must not start with '-' or contain whitespace or control characters.".to_string());
+    }
+    if let Some(user) = cfg.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        if has_unsafe_ssh_value(user, false) {
+            return Err("Invalid SSH tunnel user: must not start with '-' or contain whitespace or control characters.".to_string());
+        }
+    }
+    if let Some(key_path) = cfg.key_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        if has_unsafe_ssh_value(key_path, true) {
+            return Err("Invalid SSH key path: must not start with '-' or contain control characters.".to_string());
+        }
+    }
+    if let Some(target_host) = db_host {
+        if target_host.is_empty() || has_unsafe_ssh_value(target_host, false) {
+            return Err("Invalid database host for SSH tunnel forwarding.".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// The exact argument list for one tunnel.
 ///
 /// Pure, so the whole command line is testable without a server. The order is
@@ -276,11 +315,16 @@ pub fn ssh_args(
     local_port: u16,
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
+    let forward_host = if db_host.contains(':') && !db_host.starts_with('[') {
+        format!("[{db_host}]")
+    } else {
+        db_host.to_string()
+    };
 
     // No remote command: this process only forwards.
     args.push("-N".to_string());
     args.push("-L".to_string());
-    args.push(format!("127.0.0.1:{local_port}:{db_host}:{db_port}"));
+    args.push(format!("127.0.0.1:{local_port}:{forward_host}:{db_port}"));
 
     // Fail instead of running a tunnel that forwards nothing.
     args.push("-o".to_string());
@@ -348,6 +392,8 @@ pub fn ssh_args(
     args.push("-p".to_string());
     args.push(cfg.port.to_string());
 
+    // End of options so a target host/user cannot ever be parsed as a flag.
+    args.push("--".to_string());
     // Last: everything after the target is a remote command.
     args.push(ssh_target(cfg));
     args
@@ -475,6 +521,7 @@ async fn open_once(
     db_host: &str,
     db_port: u16,
 ) -> Result<SshTunnel, TunnelError> {
+    validate_tunnel_config_with_target(cfg, Some(db_host)).map_err(TunnelError::SpawnFailed)?;
     let local_port =
         pick_local_port().map_err(|e| TunnelError::LocalPortUnavailable(e.to_string()))?;
     let args = ssh_args(cfg, db_host, db_port, local_port);
@@ -722,9 +769,33 @@ mod ssh_tunnel_tests {
                 "BatchMode=yes",
                 "-p",
                 "2222",
+                "--",
                 "deploy@bastion.example.com",
             ]
         );
+    }
+
+    #[test]
+    fn rejects_leading_dash_option_injection_in_host_user_or_key_path() {
+        let mut bad_host = agent(Some("deploy"));
+        bad_host.host = "-oProxyCommand=id".to_string();
+        assert!(validate_tunnel_config(&bad_host).is_err());
+
+        let mut bad_user = agent(Some("-oProxyCommand=id"));
+        bad_user.host = "bastion.example.com".to_string();
+        assert!(validate_tunnel_config(&bad_user).is_err());
+
+        let mut bad_key = key_file(Some("-oProxyCommand=id"), "");
+        bad_key.host = "bastion.example.com".to_string();
+        assert!(validate_tunnel_config(&bad_key).is_err());
+
+        let mut bad_ctrl = agent(Some("deploy\n"));
+        bad_ctrl.host = "bastion.example.com".to_string();
+        assert!(validate_tunnel_config_with_target(&bad_ctrl, Some("db.internal")).is_err());
+
+        assert!(validate_tunnel_config_with_target(&agent(Some("deploy")), Some("-bad")).is_err());
+        assert!(validate_tunnel_config_with_target(&agent(Some("deploy")), Some("::1")).is_ok());
+        assert!(ssh_args(&agent(Some("deploy")), "::1", 5432, 61234).contains(&"127.0.0.1:61234:[::1]:5432".to_string()));
     }
 
     /// `ssh` reads everything after the target as a remote command, so a flag

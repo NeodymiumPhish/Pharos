@@ -386,9 +386,24 @@ fn gzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
     encoder.finish().map_err(|e| e.to_string())
 }
 
+const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
+
+fn zeroize_key(key: &mut [u8; 32]) {
+    for b in key.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    flate2::read::GzDecoder::new(bytes)
+        .take(MAX_BACKUP_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 > MAX_BACKUP_BYTES {
+        return Err("Backup archive exceeds the 512 MB safety limit.".to_string());
+    }
     Ok(out)
 }
 
@@ -397,8 +412,10 @@ fn seal(plain: &[u8], passphrase: &str, iterations: u32) -> Result<(EncryptionHe
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut nonce);
-    let key = derive_key(passphrase, &salt, iterations);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let mut key = derive_key(passphrase, &salt, iterations);
+    let cipher = Aes256Gcm::new_from_slice(&key);
+    zeroize_key(&mut key);
+    let cipher = cipher.map_err(|e| e.to_string())?;
     let sealed = cipher
         .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: AAD })
         .map_err(|_| "Encryption failed.".to_string())?;
@@ -429,8 +446,10 @@ fn open_sealed(header: &EncryptionHeader, ciphertext: &str, passphrase: &str) ->
         return Err(damaged());
     }
     let sealed = b64().decode(ciphertext).map_err(|_| WRONG_PASSWORD_MESSAGE.to_string())?;
-    let key = derive_key(passphrase, &salt, header.iterations);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let mut key = derive_key(passphrase, &salt, header.iterations);
+    let cipher = Aes256Gcm::new_from_slice(&key);
+    zeroize_key(&mut key);
+    let cipher = cipher.map_err(|e| e.to_string())?;
     cipher
         .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed, aad: AAD })
         .map_err(|_| WRONG_PASSWORD_MESSAGE.to_string())
@@ -439,31 +458,54 @@ fn open_sealed(header: &EncryptionHeader, ciphertext: &str, passphrase: &str) ->
 // ==================== Reading a file ====================
 
 fn read_envelope(path: &str) -> Result<BackupEnvelope, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {}", path, e))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not read {}: {}", path, e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BACKUP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read {}: {}", path, e))?;
+    if bytes.len() as u64 > MAX_BACKUP_BYTES {
+        return Err("Backup file exceeds the 512 MB safety limit.".to_string());
+    }
     parse_envelope(&bytes)
 }
 
 fn parse_envelope(bytes: &[u8]) -> Result<BackupEnvelope, String> {
     let not_a_backup = || "This file is not a Pharos app data export.".to_string();
-    // Read the two header fields first, so a JSON file of some other kind is
-    // named as that rather than as a decode error about a missing field.
+    // Single-pass outer envelope parse: `RawValue` defers payload parsing
+    // until format and version have been checked.
     #[derive(Deserialize)]
-    struct Head {
+    struct RawEnvelope {
         format: Option<String>,
         version: Option<u32>,
+        encryption: Option<EncryptionHeader>,
+        ciphertext: Option<String>,
+        payload: Option<Box<serde_json::value::RawValue>>,
     }
-    let head: Head = serde_json::from_slice(bytes).map_err(|_| not_a_backup())?;
-    if head.format.as_deref() != Some(BACKUP_FORMAT) {
+    let raw: RawEnvelope = serde_json::from_slice(bytes).map_err(|_| not_a_backup())?;
+    if raw.format.as_deref() != Some(BACKUP_FORMAT) {
         return Err(not_a_backup());
     }
-    let version = head.version.unwrap_or(0);
+    let version = raw.version.unwrap_or(0);
     if version == 0 || version > BACKUP_VERSION {
         return Err(format!(
             "This file was exported by a newer version of Pharos (format {}). Update Pharos to import it.",
             version
         ));
     }
-    serde_json::from_slice(bytes).map_err(|e| format!("This file is damaged: {}", e))
+    let payload = match raw.payload {
+        Some(raw_payload) => Some(
+            serde_json::from_str(raw_payload.get())
+                .map_err(|e| format!("This file is damaged: {}", e))?,
+        ),
+        None => None,
+    };
+    Ok(BackupEnvelope {
+        format: BACKUP_FORMAT.to_string(),
+        version,
+        encryption: raw.encryption,
+        ciphertext: raw.ciphertext,
+        payload,
+    })
 }
 
 /// The payload, opened with `passphrase` when the file is encrypted. `Ok(None)`
@@ -876,10 +918,18 @@ async fn import_connections(
             outcome.skipped += 1;
             continue;
         }
+        let mut sanitized = config.clone();
+        if let Some(ref tunnel) = sanitized.ssh_tunnel {
+            crate::db::ssh_tunnel::validate_tunnel_config(tunnel)
+                .map_err(|e| format!("Could not import the connection \u{201C}{}\u{201D}: {}", sanitized.name, e))?;
+        }
+        // Untrusted imported records do not auto-connect or inherit MCP grants.
+        sanitized.connect_on_launch = false;
+        sanitized.mcp_access = Default::default();
         // The one path every connection save takes: the secrets go to the
         // Keychain (or, for a record that does not remember them, to this
         // run's memory), the record to SQLite.
-        super::connection::save_connection(config.clone(), state)
+        super::connection::save_connection(sanitized, state)
             .await
             .map_err(|e| format!("Could not import the connection \u{201C}{}\u{201D}: {}", config.name, e))?;
         if exists {

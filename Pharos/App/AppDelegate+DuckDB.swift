@@ -239,7 +239,7 @@ extension AppDelegate {
         }
         let alert = NSAlert()
         alert.messageText = String(localized: "Attach \(DisplayEscape.escaped(link.fileName)) from \(DisplayEscape.escaped(link.host))?")
-        alert.informativeText = String(localized: "Pharos attaches the database read-only as \(link.alias) in a new in-memory database. DuckDB reads the file from this address while you run queries.\n\n\(DisplayEscape.escaped(link.databaseURL.absoluteString))")
+        alert.informativeText = String(localized: "Pharos attaches the database read-only as \(link.alias) in a new isolated in-memory database (cloud credentials are dropped and local file access is restricted). DuckDB reads the file from this address while you run queries.\n\n\(DisplayEscape.escaped(link.databaseURL.absoluteString))")
         alert.addButton(withTitle: String(localized: "Attach"))
         alert.addButton(withTitle: String(localized: "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }

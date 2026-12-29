@@ -237,6 +237,65 @@ pub fn ends_in_line_comment(sql: &str) -> bool {
     in_comment
 }
 
+/// Every function identifier called with `(` outside comments and string literals,
+/// lowercased (with `""` unescaped for double-quoted identifiers).
+pub fn call_identifiers(sql: &str) -> Vec<String> {
+    let b = sql.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    let skip_ws_and_comments = |mut j: usize| -> usize {
+        while j < n {
+            if b[j].is_ascii_whitespace() {
+                j += 1;
+            } else if b[j] == b'-' && j + 1 < n && b[j + 1] == b'-' {
+                j = skip_line_comment(b, j);
+            } else if b[j] == b'/' && j + 1 < n && b[j + 1] == b'*' {
+                j = skip_block_comment(b, j);
+            } else {
+                break;
+            }
+        }
+        j
+    };
+
+    while i < n {
+        match b[i] {
+            b'-' if i + 1 < n && b[i + 1] == b'-' => i = skip_line_comment(b, i),
+            b'/' if i + 1 < n && b[i + 1] == b'*' => i = skip_block_comment(b, i),
+            b'\'' => i = skip_single_quoted(b, i),
+            b'$' => match dollar_tag_end(b, i) {
+                Some(open_end) => i = skip_dollar_quoted(b, i, open_end),
+                None => i += 1,
+            },
+            b'"' => {
+                let end = skip_double_quoted(b, i);
+                let inner_end = if end > i + 1 && b[end - 1] == b'"' { end - 1 } else { end };
+                let ident = sql[i + 1..inner_end].replace("\"\"", "\"").to_ascii_lowercase();
+                let next = skip_ws_and_comments(end);
+                if next < n && b[next] == b'(' && !ident.is_empty() {
+                    out.push(ident);
+                }
+                i = end;
+            }
+            c if matches!(c, b'E' | b'e' | b'B' | b'b' | b'X' | b'x') && i + 1 < n && b[i + 1] == b'\'' => {
+                i = skip_single_quoted(b, i + 1);
+            }
+            c if is_ident_start(c) => {
+                let end = ident_end(b, i);
+                let next = skip_ws_and_comments(end);
+                if next < n && b[next] == b'(' {
+                    out.push(sql[i..end].to_ascii_lowercase());
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 // MARK: - Statement state
 
 /// What the scanner knows about the statement it is in.
@@ -302,15 +361,51 @@ pub(crate) fn skip_single_quoted(b: &[u8], start: usize) -> usize {
         && (b[start - 1] == b'E' || b[start - 1] == b'e')
         && (start < 2 || !is_ident_byte(b[start - 2]));
     let mut i = start + 1;
-    while i < n {
-        match b[i] {
-            b'\\' if escapes && i + 1 < n => i += 2,
-            b'\'' if i + 1 < n && b[i + 1] == b'\'' => i += 2,
-            b'\'' => return i + 1,
-            _ => i += 1,
+    loop {
+        while i < n {
+            match b[i] {
+                b'\\' if escapes && i + 1 < n => i += 2,
+                b'\'' if i + 1 < n && b[i + 1] == b'\'' => i += 2,
+                b'\'' => {
+                    i += 1;
+                    break;
+                }
+                _ => i += 1,
+            }
         }
+        if i >= n || !escapes {
+            return i.min(n);
+        }
+        // In PostgreSQL, an E'...' literal continued across whitespace/comments
+        // containing at least one newline keeps escape-string semantics on the
+        // following '...' segment.
+        let mut j = i;
+        let mut saw_newline = false;
+        while j < n {
+            if b[j] == b'\n' || b[j] == b'\r' {
+                saw_newline = true;
+                j += 1;
+            } else if b[j].is_ascii_whitespace() {
+                j += 1;
+            } else if b[j] == b'-' && j + 1 < n && b[j + 1] == b'-' {
+                j = skip_line_comment(b, j);
+                saw_newline = true;
+            } else if b[j] == b'/' && j + 1 < n && b[j + 1] == b'*' {
+                let next = skip_block_comment(b, j);
+                if b[j..next].iter().any(|c| *c == b'\n' || *c == b'\r') {
+                    saw_newline = true;
+                }
+                j = next;
+            } else {
+                break;
+            }
+        }
+        if saw_newline && j < n && b[j] == b'\'' {
+            i = j + 1;
+            continue;
+        }
+        return i;
     }
-    n
 }
 
 /// Index just past the closing quote of the quoted identifier at `start`.
@@ -644,5 +739,17 @@ mod tests {
         let text = "SELECT 'café;'; -- naïve ;\nSELECT 'ü'";
         assert_eq!(bodies(text), vec!["SELECT 'café;'", "SELECT 'ü'"]);
         tiles(text);
+    }
+
+    #[test]
+    fn call_identifiers_and_escape_continuations() {
+        // Multi-line PostgreSQL E'...' continuation keeps backslash-escape semantics.
+        let escaped = "SELECT E'a'\n'\\'; DROP TABLE t;' ; SELECT 2";
+        assert_eq!(bodies(escaped), vec!["SELECT E'a'\n'\\'; DROP TABLE t;'", "SELECT 2"]);
+        tiles(escaped);
+
+        // Function call extraction skips comments, single-quoted/E'...' strings, and $$ strings.
+        let sql = "SELECT pg_catalog.set_config('x', 'pg_read_file(1)', false), \"PG_Read_File\" /* c */ ('/etc'), $$lo_import(1)$$ -- dblink(1)";
+        assert_eq!(call_identifiers(sql), vec!["set_config", "pg_read_file"]);
     }
 }

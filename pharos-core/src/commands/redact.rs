@@ -34,9 +34,9 @@ use super::sql_lexer::{dollar_tag_end, is_ident_byte, skip_block_comment, skip_d
 pub const MASK: &str = "********";
 
 /// Keys of a DuckDB `CREATE SECRET` whose value is secret (rule 2).
-const SECRET_KEYS: [&str; 10] = [
+const SECRET_KEYS: [&str; 12] = [
     "password", "secret", "token", "session_token", "account_key", "client_secret", "connection_string", "uri",
-    "sslpassword", "oauth_client_secret",
+    "sslpassword", "oauth_client_secret", "bearer_token", "http_proxy_password",
 ];
 
 /// DuckDB settings whose value is a secret (rule 4).
@@ -52,6 +52,7 @@ enum Tok {
     /// A dollar-quoted body: its content between the tags.
     Dollar { content: Range<usize> },
     Semi,
+    LParen,
     Other,
 }
 
@@ -105,6 +106,9 @@ fn tokens(sql: &str) -> Vec<Tok> {
         } else if c == b';' {
             out.push(Tok::Semi);
             i += 1;
+        } else if c == b'(' {
+            out.push(Tok::LParen);
+            i += 1;
         } else {
             // A UTF-8 lead byte and its continuation bytes are one "other".
             i += 1;
@@ -142,7 +146,7 @@ fn secret_ranges(sql: &str) -> Vec<Range<usize>> {
                     Some(Tok::Word(w)) => Some(word(w)),
                     _ => None,
                 };
-                let whole = matches!(tok, Tok::Str { .. })
+                let whole = (matches!(tok, Tok::Str { .. }) || matches!(tok, Tok::Dollar { .. }))
                     && (in_set_secret
                         || key.as_deref().is_some_and(|key| key == "password" || (in_create_secret && SECRET_KEYS.contains(&key))));
                 in_set_secret = false;
@@ -204,11 +208,28 @@ pub(crate) fn creates_stored_secret(statement: &str) -> bool {
     let toks = tokens(statement);
     let words: Vec<String> = toks
         .iter()
-        .map_while(|t| match t {
+        .take_while(|t| !matches!(t, Tok::Semi | Tok::LParen))
+        .filter_map(|t| match t {
             Tok::Word(r) => Some(statement[r.clone()].to_ascii_lowercase()),
             _ => None,
         })
         .collect();
+    if words.first().map(String::as_str) == Some("set") {
+        let setting = match words.get(1).map(String::as_str) {
+            Some("global") | Some("session") | Some("local") => words.get(2),
+            _ => words.get(1),
+        };
+        if setting.map(String::as_str) == Some("default_secret_storage") {
+            return toks
+                .iter()
+                .take_while(|t| !matches!(t, Tok::Semi))
+                .find_map(|t| match t {
+                    Tok::Str { content } => Some(!statement[content.clone()].eq_ignore_ascii_case("memory")),
+                    _ => None,
+                })
+                .unwrap_or(true);
+        }
+    }
     if !is_create_secret(&toks, statement) {
         return false;
     }
@@ -233,12 +254,12 @@ fn in_literal(sql: &str, content: Range<usize>) -> Vec<Range<usize>> {
     let mut from = 0;
     while let Some(at) = lower[from..].find("password") {
         let mut i = from + at + "password".len();
-        while i < b.len() && b[i] == b' ' {
+        while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
         if i < b.len() && b[i] == b'=' {
             i += 1;
-            while i < b.len() && b[i] == b' ' {
+            while i < b.len() && b[i].is_ascii_whitespace() {
                 i += 1;
             }
             let start = i;
@@ -349,6 +370,8 @@ mod tests {
                    "CREATE SECRET pg (TYPE postgres, HOST 'h', PASSWORD '********')");
         assert_eq!(r("CREATE SECRET a (TYPE azure, CONNECTION_STRING 'AccountKey=zz')"),
                    "CREATE SECRET a (TYPE azure, CONNECTION_STRING '********')");
+        assert_eq!(r("CREATE SECRET b (TYPE http, BEARER_TOKEN 'tok123', HTTP_PROXY_PASSWORD 'ppw')"),
+                   "CREATE SECRET b (TYPE http, BEARER_TOKEN '********', HTTP_PROXY_PASSWORD '********')");
         // Outside CREATE SECRET a word "secret" is just a word.
         assert_eq!(r("SELECT secret 'x'"), "SELECT secret 'x'");
         // Each statement on its own.

@@ -66,14 +66,16 @@ enum IntelligenceEndpoint {
         return .success(url)
     }
 
-    /// Whether `host` is this Mac: `localhost`, a name under `.localhost`,
-    /// 127.0.0.0/8 or `::1`. Decided from the name alone, never by a lookup:
-    /// a name that merely resolves to 127.0.0.1 today is not a promise.
+    /// Whether `host` is this Mac: `localhost`, 127.0.0.0/8, or `::1`.
+    /// `*.localhost` subdomains are intentionally excluded on macOS because
+    /// mDNSResponder may forward them to upstream DNS. Decided from the name
+    /// alone, never by a lookup: a name that merely resolves to 127.0.0.1
+    /// today is not a promise.
     static func isLoopback(_ host: String) -> Bool {
         var name = host.lowercased()
         if name.hasPrefix("["), name.hasSuffix("]") { name = String(name.dropFirst().dropLast()) }
         if name.hasSuffix(".") { name.removeLast() }
-        if name == "localhost" || name.hasSuffix(".localhost") || name == "::1" { return true }
+        if name == "localhost" || name == "::1" { return true }
         let parts = name.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4, parts[0] == "127" else { return false }
         return parts.allSatisfy { part in

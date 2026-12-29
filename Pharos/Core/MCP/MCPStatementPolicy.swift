@@ -66,6 +66,7 @@ enum MCPStatementPolicy {
     /// let the user be asked instead of the app being refused.
     private static let duckDBFunctions: Set<String> = [
         "glob", "sniff_csv", "st_read", "query", "query_table", "nextval", "getenv", "duckdb_secrets", "which_secret",
+        "export_database", "import_database", "load_aws_credentials",
     ]
     private static let duckDBFunctionPrefixes = [
         "read_", "parquet_", "sqlite_", "postgres_", "mysql_", "iceberg_", "delta_", "http_",
@@ -83,6 +84,12 @@ enum MCPStatementPolicy {
     /// (`ATTACH`), code (`INSTALL`, `LOAD`), settings (`SET`, `PRAGMA`).
     private static let outsideHeads: Set<String> = [
         "COPY", "ATTACH", "DETACH", "INSTALL", "LOAD", "EXPORT", "IMPORT", "SET", "RESET", "PRAGMA", "USE",
+    ]
+
+    /// Outside-reaching keywords that are unsafe even inside `EXPLAIN (ANALYZE)`
+    /// or a CTE rather than only as the first word of a statement.
+    private static let outsideKeywordsAnywhere: Set<String> = [
+        "COPY", "ATTACH", "DETACH", "INSTALL", "LOAD", "EXPORT", "IMPORT",
     ]
 
     /// Guarded functions that write to the database and reach nowhere else.
@@ -137,6 +144,7 @@ enum MCPStatementPolicy {
                 switch token {
                 case let .word(word):
                     if writingWords.contains(word) { add(word) }
+                    if outsideKeywordsAnywhere.contains(word) { add(word, outside: true) }
                     // U&"…" and U&'…' spell a name in escapes this cannot read.
                     if word == "U", next == .punctuation(0x26), i + 2 < tokens.count {
                         switch tokens[i + 2] {
@@ -147,8 +155,8 @@ enum MCPStatementPolicy {
                     if next == .punctuation(0x28), isGuardedFunction(word.lowercased(), duckDB: duckDB) {
                         addFunction(word.lowercased())
                     }
-                    if duckDB, ["FROM", "JOIN", "DESCRIBE", "DESC", "SUMMARIZE"].contains(word) {
-                        // `FROM 'x.csv'`, `FROM "/tmp/x.parquet"`: DuckDB reads a file.
+                    if duckDB, ["FROM", "JOIN", "DESCRIBE", "DESC", "SUMMARIZE", "TABLE"].contains(word) {
+                        // `FROM 'x.csv'`, `FROM "/tmp/x.parquet"`, `DESCRIBE TABLE '/path'`: DuckDB reads a file.
                         if next == .string { add("a file or address read as a table", outside: true) }
                         if case let .quoted(name)? = next, name.contains(where: { "./:\\*".contains($0) }) {
                             add("a file or address read as a table", outside: true)
@@ -194,7 +202,7 @@ enum MCPStatementPolicy {
             var name = String(utf16CodeUnits: units, count: units.count)
             if name.hasPrefix("\"") { name.removeFirst() }
             if name.hasSuffix("\"") { name.removeLast() }
-            tokens.append(.quoted(name.replacingOccurrences(of: "\"\"", with: "\"")))
+            tokens.append(.quoted(name.replacingOccurrences(of: "\"\"", with: "\"", options: .literal)))
             quoted = nil
         }
 
@@ -250,6 +258,13 @@ enum MCPStatementPolicy {
         "show_tables", "show_tables_expanded",
     ]
 
+    /// PostgreSQL metadata/path helpers that reveal definitions or file paths
+    /// of objects outside the allowed schema.
+    private static let pgCrossSchemaFunctions: Set<String> = [
+        "pg_get_viewdef", "pg_get_functiondef", "pg_get_indexdef", "pg_get_constraintdef",
+        "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_relation_filepath",
+    ]
+
     /// Functions whose `FROM` keyword introduces an argument, not a table list.
     private static let fromArgumentFunctions: Set<String> = [
         "EXTRACT", "SUBSTRING", "TRIM", "OVERLAY", "POSITION", "BTRIM", "LTRIM", "RTRIM",
@@ -258,7 +273,7 @@ enum MCPStatementPolicy {
     private static let fromListTerminators: Set<String> = [
         "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "INTERSECT",
         "EXCEPT", "WINDOW", "FETCH", "FOR", "SET", "VALUES", "SELECT", "RETURNING",
-        "ON", "USING", "QUALIFY", "CONNECT", "START",
+        "ON", "QUALIFY", "CONNECT", "START",
     ]
 
     private static let tableKeywords: Set<String> = [
@@ -353,7 +368,7 @@ enum MCPStatementPolicy {
                     return refusal("Schema and database DDL statements are not allowed.")
                 }
                 if head == "SHOW", toks.count >= 2, case let .word(second) = toks[1] {
-                    if second == "DATABASES" || (second == "ALL" && toks.count >= 3 && toks[2] == .word("TABLES")) {
+                    if second == "DATABASES" || second == "ALL" {
                         return refusal("Catalog-wide SHOW statements are blocked; use list_tables instead.")
                     }
                 }
@@ -383,11 +398,14 @@ enum MCPStatementPolicy {
                     }
                 }
 
-                // Block set_config() and DuckDB catalog functions anywhere.
+                // Block set_config(), cross-schema PG helpers, and DuckDB catalog functions anywhere.
                 if case let .word(w) = tok, next == .punctuation(0x28) {
                     let lower = w.lowercased()
                     if lower == "set_config" {
                         return refusal("set_config() is not allowed when restricted to a schema.")
+                    }
+                    if pgCrossSchemaFunctions.contains(lower) {
+                        return refusal("Function \(lower)() can expose objects outside this schema.")
                     }
                     if duckDB && duckDBCatalogFunctions.contains(lower) {
                         return refusal("Catalog function \(lower)() is blocked; use list_tables and describe_table instead.")
@@ -397,6 +415,9 @@ enum MCPStatementPolicy {
                     let lower = q.lowercased()
                     if lower == "set_config" {
                         return refusal("set_config() is not allowed when restricted to a schema.")
+                    }
+                    if pgCrossSchemaFunctions.contains(lower) {
+                        return refusal("Function \(lower)() can expose objects outside this schema.")
                     }
                     if duckDB && duckDBCatalogFunctions.contains(lower) {
                         return refusal("Catalog function \(lower)() is blocked; use list_tables and describe_table instead.")
@@ -438,6 +459,15 @@ enum MCPStatementPolicy {
                         }
                     } else if expectTable && ["ONLY", "LATERAL", "IF", "NOT", "EXISTS", "CONCURRENTLY"].contains(w) {
                         // Keep expectTable true across table-clause modifiers
+                    } else if w == "USING" {
+                        // JOIN t USING (col) is a column list; MERGE/DELETE ... USING s is a table reference.
+                        if next == .punctuation(0x28) {
+                            expectTable = false
+                            inFromList = false
+                        } else {
+                            expectTable = true
+                            inFromList = true
+                        }
                     } else if inFromList && fromListTerminators.contains(w) {
                         expectTable = false
                         inFromList = false

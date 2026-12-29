@@ -332,18 +332,21 @@ final class AppStateManager: ObservableObject {
     }
 
     func deleteConnection(id: String) {
-        do {
-            try PharosCore.deleteConnection(id: id)
-            connectionStatuses.removeValue(forKey: id)
-            // Every window that was pointed at the deleted record, not just
-            // the key one.
-            for session in sessions where session.activeConnectionId == id {
-                session.activeConnectionId = nil
+        connectionStatuses.removeValue(forKey: id)
+        // Every window that was pointed at the deleted record, not just
+        // the key one.
+        for session in sessions where session.activeConnectionId == id {
+            session.activeConnectionId = nil
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await PharosCore.deleteConnectionAsync(id: id)
+                self.loadConnections()
+            } catch {
+                Log.state.error("Failed to delete connection: \(error.localizedDescription, privacy: .public)")
+                self.lastError = "Failed to delete connection: \(error.localizedDescription)"
             }
-            loadConnections()
-        } catch {
-            Log.state.error("Failed to delete connection: \(error.localizedDescription, privacy: .public)")
-            lastError = "Failed to delete connection: \(error.localizedDescription)"
         }
     }
 

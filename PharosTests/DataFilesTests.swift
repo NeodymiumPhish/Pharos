@@ -20,6 +20,11 @@ func runTests() {
            "a card with text gets the quoted path")
     expect(DataFiles.insertion(for: [u("/d/it's.parquet")], cardIsEmpty: true) == "SELECT * FROM read_parquet('/d/it''s.parquet')",
            "a quote in the path is doubled")
+    // Combining acute (U+0301) fused with `'` must still be doubled at code-unit level.
+    expect(DataFiles.literal(u("/d/'\u{0301}.csv")) == "'/d/''\u{0301}.csv'",
+           "combining mark after single quote is escaped literally")
+    expect(DataFiles.quoted("a\"\u{0301}b") == "\"a\"\"\u{0301}b\"",
+           "combining mark after double quote is escaped literally")
     expect(DataFiles.insertion(for: [u("/d/a.csv"), u("/d/b.csv")], cardIsEmpty: true)
            == "SELECT * FROM read_csv(['/d/a.csv', '/d/b.csv'], union_by_name = true)", "several of one kind: one reader")
     expect(DataFiles.insertion(for: [u("/d/a.xlsx"), u("/d/b.xlsx")], cardIsEmpty: true)

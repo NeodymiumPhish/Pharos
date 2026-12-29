@@ -46,7 +46,8 @@ enum MCPAppIdentifier {
     /// The app that launched the process `bridgePid` (the bridge itself is
     /// Pharos, and is not looked at), or nil when none can be named.
     static func identify(bridgePid: pid_t, facts: (pid_t) -> ProcessFacts?,
-                         bundle: (String) -> (id: String, name: String)? = appBundle(containing:)) -> MCPAppIdentity? {
+                         bundle: (String) -> (id: String, name: String)? = appBundle(containing:),
+                         verifiedBundle: ((String, String) -> (id: String, name: String)?)? = nil) -> MCPAppIdentity? {
         guard let bridge = facts(bridgePid) else { return nil }
         var pid = bridge.parent
         var seen: Set<pid_t> = [bridgePid]
@@ -56,19 +57,46 @@ enum MCPAppIdentifier {
             case .apple:
                 pid = process.parent
             case let .team(team, identifier, summary):
-                let app = process.path.flatMap(bundle)
+                let app = process.path.flatMap { path in
+                    if let verifiedBundle { return verifiedBundle(path, team) }
+                    return bundle(path)
+                }
                 return MCPAppIdentity(id: "team:\(team):\(app?.id ?? identifier)",
                                       name: app?.name ?? identifier,
                                       detail: summary ?? team, signed: true)
             case .unsigned:
                 guard let path = process.path else { return nil }
-                let app = bundle(path)
+                let app = verifiedBundle == nil ? bundle(path) : nil
                 return MCPAppIdentity(id: "path:\(path)",
                                       name: app?.name ?? (path as NSString).lastPathComponent,
                                       detail: path, signed: false)
             }
         }
         return nil
+    }
+
+    /// Verifies the enclosing `.app` bundle's code signature and Team ID before
+    /// reading its `CFBundleIdentifier` / display name from `kSecCodeInfoPList`.
+    static func verifiedAppBundle(containing path: String, expectedTeam: String) -> (id: String, name: String)? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard let i = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        let bundlePath = parts[...i].joined(separator: "/")
+        let bundleURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let staticCode,
+              SecStaticCodeCheckValidity(staticCode, [], nil) == errSecSuccess else { return nil }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dict = info as? [String: Any],
+              let team = dict[kSecCodeInfoTeamIdentifier as String] as? String,
+              !team.isEmpty, team == expectedTeam,
+              let plist = dict[kSecCodeInfoPList as String] as? [String: Any],
+              let id = plist["CFBundleIdentifier"] as? String, !id.isEmpty else { return nil }
+        let name = (plist["CFBundleDisplayName"] as? String)
+            ?? (plist["CFBundleName"] as? String)
+            ?? ((bundlePath as NSString).lastPathComponent as NSString).deletingPathExtension
+        return (id, name)
     }
 
     /// The outermost `.app` bundle around `path`: a helper inside Claude.app
@@ -89,7 +117,8 @@ enum MCPAppIdentifier {
     static func forPeer(_ fd: Int32) -> MCPAppIdentity? {
         guard let pid = peerPid(fd) else { return nil }
         guard peerIsPharos(fd) else { return nil }
-        return identify(bridgePid: pid, facts: systemFacts)
+        return identify(bridgePid: pid, facts: systemFacts, bundle: { _ in nil },
+                        verifiedBundle: verifiedAppBundle(containing:expectedTeam:))
     }
 
     /// Whether the process at the other end of `fd` runs this app's own
@@ -148,9 +177,16 @@ enum MCPAppIdentifier {
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        let startTime = info.kp_proc.p_starttime
         var buffer = [CChar](repeating: 0, count: 4096)   // PROC_PIDPATHINFO_MAXSIZE
         let path = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
-        return ProcessFacts(parent: info.kp_eproc.e_ppid, path: path, signer: signer(of: pid))
+        let processSigner = signer(of: pid)
+        var check = kinfo_proc()
+        var checkSize = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 4, &check, &checkSize, nil, 0) == 0, checkSize > 0,
+              check.kp_proc.p_starttime.tv_sec == startTime.tv_sec,
+              check.kp_proc.p_starttime.tv_usec == startTime.tv_usec else { return nil }
+        return ProcessFacts(parent: info.kp_eproc.e_ppid, path: path, signer: processSigner)
     }
 
     private static let appleAnchor: SecRequirement? = {

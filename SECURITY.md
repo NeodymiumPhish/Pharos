@@ -27,6 +27,7 @@ Pharos compiles these C and C++ libraries into the app. A security fix in one of
 | curl | HTTP for DuckDB's `httpfs` | `VCPKG_TAG` |
 | libpq | DuckDB's `postgres_scanner` | `VCPKG_TAG` |
 | lz4, expat, minizip-ng | DuckDB's extensions | `VCPKG_TAG` |
+| SQLite | DuckDB's `sqlite_scanner` amalgamation | `SQLITE_VERSION` and `SQLITE_SHA256` in `scripts/build-duckdb.sh` |
 | DuckDB and its extensions | the DuckDB engine | `DUCKDB_TAG` in `scripts/build-duckdb.sh`, commits in `pharos-core/duckdb/extension_config.cmake` |
 
 The PostgreSQL connections of Pharos itself do not use OpenSSL: they use the macOS Security framework through `sqlx`.
@@ -38,11 +39,10 @@ The PostgreSQL connections of Pharos itself do not use OpenSSL: they use the mac
 
 ### Update OpenSSL, curl or libpq
 
-1. Set `VCPKG_TAG` in `scripts/build-duckdb.sh` to a vcpkg release that has the fixed version (its `ports/<library>/vcpkg.json`).
-2. Delete `pharos-core/target/duckdb-build/vcpkg`, so the script clones the new tag.
-3. Run `scripts/build-duckdb.sh arm64` and `scripts/build-duckdb.sh x86_64`.
-4. Run the Rust tests: `cd pharos-core && cargo test --release`.
-5. Run `scripts/gen-third-party-notices.sh` and commit the notices with the change.
-6. Release a new version of Pharos.
+1. Set `VCPKG_TAG` and `VCPKG_COMMIT` in `scripts/build-duckdb.sh` to a vcpkg release that has the fixed version (its `ports/<library>/vcpkg.json`).
+2. Run `scripts/build-duckdb.sh arm64` and `scripts/build-duckdb.sh x86_64` (each `VCPKG_TAG` gets its own `vcpkg-<tag>` checkout).
+3. Run the Rust tests: `cd pharos-core && cargo test --release`.
+4. Run `scripts/gen-third-party-notices.sh` and commit the notices with the change.
+5. Release a new version of Pharos.
 
 A security fix in DuckDB itself or in one of its extensions follows the same steps with `DUCKDB_TAG` and the extension commits that DuckDB's release pins (`.github/config/extensions/*.cmake` in the DuckDB repository).

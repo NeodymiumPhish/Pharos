@@ -95,6 +95,8 @@ func runTests() {
     expect("SELECT pg_advisory_lock(1)", ["pg_advisory_lock()"], "a lock that outlives the transaction")
     expect("SELECT query_to_xml('delete from t returning *', true, true, '')", ["query_to_xml()"], "SQL in a string")
     expect("SELECT U&\"\\0070g_read_file\"('/etc/passwd')", ["a Unicode-escaped name"], "a Unicode-escaped function name")
+    expect(#"SELECT E'\'', pg_read_file('/etc/passwd') -- '"#, ["pg_read_file()"], "E'\\'' escape literal does not blind scanner")
+    expect("EXPLAIN (ANALYZE) COPY t TO '/tmp/out'", ["COPY"], "EXPLAIN COPY is caught")
 
     // MARK: What the seven keywords missed (DuckDB)
 
@@ -116,6 +118,8 @@ func runTests() {
     expect("PRAGMA database_size", duckDB: true, ["PRAGMA"], "PRAGMA")
     expect("SELECT * FROM sqlite_scan('/tmp/pharos.db', 'query_variables')", duckDB: true, ["sqlite_scan()"], "sqlite_scan")
     expect("SELECT * FROM query('DELETE FROM t')", duckDB: true, ["query()"], "query()")
+    expect("DESCRIBE TABLE '/etc/passwd'", duckDB: true, ["a file or address read as a table"], "DESCRIBE TABLE path")
+    expect("SELECT export_database('/tmp/out')", duckDB: true, ["export_database()"], "export_database()")
 
     // DuckDB's own heads are not PostgreSQL's.
     expect("FROM t", ["FROM"], "FROM-first is not a PostgreSQL read")
@@ -140,6 +144,7 @@ func runTests() {
         expectOutside(sql, duckDB: true, [], "inside the database (DuckDB): \(sql)")
     }
     expectOutside("COPY t TO PROGRAM 'curl …'", ["COPY"], "outside: COPY TO PROGRAM")
+    expectOutside("EXPLAIN (ANALYZE) COPY t TO '/tmp/out'", ["COPY"], "outside: EXPLAIN COPY")
     expectOutside("SELECT pg_read_file('/etc/passwd')", ["pg_read_file()"], "outside: a server file")
     expectOutside("INSERT INTO t SELECT * FROM dblink('host=x', 'select 1') AS d(i int)", ["dblink()"], "outside: dblink inside a write")
     expectOutside("SET ROLE postgres", ["SET"], "outside: SET")
@@ -207,6 +212,9 @@ func runTests() {
     expectSchemaRefused("CREATE TABLE IF NOT EXISTS public.evil(x INT)")
     expectSchemaRefused("SELECT * FROM duckdb_tables()", duckDB: true, contains: "list_tables")
     expectSchemaRefused("SHOW ALL TABLES", duckDB: true)
+    expectSchemaRefused("SHOW ALL")
+    expectSchemaRefused("SELECT pg_get_viewdef('public.secret_v'::regclass)")
+    expectSchemaRefused("DELETE FROM orders USING billing.invoices WHERE orders.id = billing.invoices.order_id")
     expectSchemaRefused("SELECT * FROM other_db.analytics.orders", schema: "analytics", duckDB: true)
 
     if failures == 0 { print("\nALL PASSED") } else { print("\n\(failures) FAILED"); exit(1) }

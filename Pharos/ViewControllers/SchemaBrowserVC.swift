@@ -345,15 +345,22 @@ class SchemaBrowserVC: NSViewController {
                     self.updateEmptyState()
                 }
 
-                // Load ALL schemas' tables concurrently (tables only — columns are lazy)
+                // Load schemas' tables with bounded concurrency (tables only — columns are lazy)
                 await withTaskGroup(of: Void.self) { group in
+                    let maxConcurrency = 4
+                    var inFlight = 0
                     for schemaNode in schemaNodes {
+                        if inFlight >= maxConcurrency {
+                            await group.next()
+                            inFlight -= 1
+                        }
                         // No `[weak self]`: the group is awaited inline, so the
                         // enclosing task already holds `self` strongly for
                         // longer than any of these child tasks can live.
                         group.addTask {
                             await self.loadTablesForSchema(schemaNode, connectionId: connectionId)
                         }
+                        inFlight += 1
                     }
                 }
 
@@ -365,12 +372,6 @@ class SchemaBrowserVC: NSViewController {
                         refreshedSchemas: self.connectionId == connectionId
                             ? self.refreshedSchemas : []
                     )
-                    // Auto-refresh row counts if still active
-                    let home = self.engine(for: connectionId).defaultSchema
-                    if self.connectionId == connectionId,
-                       schemaNodes.contains(where: { $0.schemaName == home }) {
-                        self.refreshRowCounts(for: home)
-                    }
                 }
             } catch {
                 Log.schema.error("Failed to load schemas: \(error.localizedDescription, privacy: .public)")
@@ -765,7 +766,6 @@ class SchemaBrowserVC: NSViewController {
         activeSchemaFilter = name
         rebuildDisplayTree()
         updateEmptyState()
-        refreshRowCounts(for: name)
     }
 
     func showAllSchemas() {

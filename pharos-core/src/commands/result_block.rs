@@ -216,12 +216,22 @@ impl<'a> ResultBlock<'a> {
         let rows = u32_at(8).unwrap();
         let columns = u32_at(12).unwrap();
         let bitmap = rows.div_ceil(8);
+        let min_per_col = 4usize
+            .checked_add(padded(bitmap))
+            .and_then(|n| rows.checked_add(1)?.checked_mul(4)?.checked_add(n))
+            .ok_or_else(|| "PRB1 header dimensions overflow".to_string())?;
+        if columns.checked_mul(min_per_col).is_none_or(|min_total| min_total > data.len() - 16) {
+            return Err("PRB1 header dimensions exceed block length".into());
+        }
         let mut at = 16;
         let mut parts = Vec::with_capacity(columns);
         for c in 0..columns {
             let length = u32_at(at).ok_or_else(|| format!("column {} is cut short", c))?;
             at += 4;
-            let need = padded(bitmap) + 4 * (rows + 1) + padded(length);
+            let need = min_per_col
+                .checked_sub(4)
+                .and_then(|base| base.checked_add(padded(length)))
+                .ok_or_else(|| format!("column {} length overflows", c))?;
             if data.len() - at < need {
                 return Err(format!("column {} is cut short", c));
             }

@@ -26,7 +26,10 @@ set -f
 IFS='
 '
 for app in $found; do
-    try "$app"
+    bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)
+    if [ "$bundle_id" = "com.pharos.client" ] && /usr/bin/codesign --verify --quiet "$app" 2>/dev/null; then
+        try "$app"
+    fi
 done
 
 echo "Pharos is not installed. Install it in /Applications (brew install --cask pharos), then restart Claude." >&2

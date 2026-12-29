@@ -110,7 +110,12 @@ pub fn check(conn: &Connection, sql: &str, allowed_schema: Option<&str>) -> Resu
 pub fn check_write_schema(conn: &Connection, sql: &str, allowed_schema: &str) -> Result<(), String> {
     let scope = SchemaScope::resolve(conn, allowed_schema)?;
     for stmt in super::exec::statements(sql) {
-        let lower = stmt.trim_start().to_ascii_lowercase();
+        let body = crate::commands::sql_lexer::split_chunks(&stmt)
+            .into_iter()
+            .find(|c| !c.body.is_empty())
+            .map(|c| c.body(&stmt))
+            .unwrap_or(&stmt);
+        let lower = body.trim_start().to_ascii_lowercase();
         if lower.starts_with("use ")
             || lower.starts_with("attach ")
             || lower.starts_with("detach ")
@@ -150,10 +155,16 @@ struct Guard<'a> {
 }
 
 /// The statement an `EXPLAIN [ANALYZE] [(options)]` explains: it is what
-/// runs, or would. Any other statement is itself.
+/// runs, or would. Leading SQL comments are stripped first so
+/// `/* note */ EXPLAIN ...` is still unwrapped. Any other statement is itself.
 fn explained(statement: &str) -> &str {
-    let rest = statement.trim_start();
-    let Some(mut rest) = strip_word(rest, "EXPLAIN") else { return statement };
+    let body = crate::commands::sql_lexer::split_chunks(statement)
+        .into_iter()
+        .find(|c| !c.body.is_empty())
+        .map(|c| c.body(statement))
+        .unwrap_or(statement);
+    let rest = body.trim_start();
+    let Some(mut rest) = strip_word(rest, "EXPLAIN") else { return body };
     if let Some(after) = strip_word(rest, "ANALYZE") {
         rest = after;
     }
@@ -336,7 +347,6 @@ fn view_query(definition: &str) -> Option<&str> {
 
 impl Guard<'_> {
 fn check_show_ref(&mut self, node: &serde_json::Map<String, Value>) -> Result<(), String> {
-    let Some(scope) = self.scope.clone() else { return Ok(()) };
     if node.get("query").is_some_and(|q| !q.is_null()) {
         // e.g. `SUMMARIZE SELECT ...` or `DESCRIBE SELECT ...`: `walk` checks the query.
         return Ok(());
@@ -349,16 +359,18 @@ fn check_show_ref(&mut self, node: &serde_json::Map<String, Value>) -> Result<()
         && !table.is_empty()
         && !table.starts_with("__")
     {
-        if !catalog.is_empty() && !catalog.eq_ignore_ascii_case(&scope.catalog) {
-            return Err(scope.refusal(&format!("Cross-database references (“{catalog}”) are not allowed.")));
-        }
-        if !schema.is_empty() && !schema.eq_ignore_ascii_case(&scope.schema) {
-            return Err(scope.refusal(&format!("Cannot access schema “{schema}”.")));
-        }
-        if catalog.is_empty() && schema.is_empty() {
-            self.check_unqualified_in_scope(table, &scope)?;
-        }
+        // Route DESCRIBE/SUMMARIZE targets through check_table even when scope is
+        // None so replacement scans (e.g. `DESCRIBE '/tmp/x.csv'`) and views that
+        // read files cannot bypass the guard.
+        self.check_table(node)?;
         return Ok(());
+    }
+    let Some(scope) = self.scope.clone() else { return Ok(()) };
+    if !catalog.is_empty() && !catalog.eq_ignore_ascii_case(&scope.catalog) {
+        return Err(scope.refusal(&format!("Cross-database references (“{catalog}”) are not allowed.")));
+    }
+    if !schema.is_empty() && !schema.eq_ignore_ascii_case(&scope.schema) {
+        return Err(scope.refusal(&format!("Cannot access schema “{schema}”.")));
     }
     Err(scope.refusal("Catalog SHOW statements are blocked; use list_tables and describe_table instead."))
 }
@@ -408,10 +420,17 @@ fn check_table_function(node: &serde_json::Map<String, Value>, scope: Option<&Sc
     if TABLE_FUNCTIONS.contains(&name.as_str()) {
         return Ok(());
     }
+    const SENSITIVE_DUCKDB_FUNCTIONS: &[&str] = &[
+        "duckdb_secrets",
+        "duckdb_settings",
+        "duckdb_logs",
+        "duckdb_temporary_files",
+    ];
     // DuckDB's own catalog and storage readers: `duckdb_tables()`,
-    // `pragma_table_info('t')`. Blocked when locked to a single schema so
-    // other schemas cannot be enumerated.
-    let catalog_reader = (name.starts_with("duckdb_") && name != "duckdb_secrets") || name.starts_with("pragma_");
+    // `pragma_table_info('t')`. Sensitive runtime tables are always blocked,
+    // and all catalog readers are blocked when locked to a single schema.
+    let catalog_reader = (name.starts_with("duckdb_") && !SENSITIVE_DUCKDB_FUNCTIONS.contains(&name.as_str()))
+        || name.starts_with("pragma_");
     if catalog_reader {
         if let Some(scope) = scope {
             return Err(scope.refusal(&format!(

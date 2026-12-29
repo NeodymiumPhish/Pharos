@@ -23,22 +23,24 @@ macro_rules! ffi_sync {
     };
 }
 
+tokio::task_local! {
+    static CALLBACK_FIRED: std::cell::Cell<bool>;
+}
+
 /// Spawn an async FFI task with panic safety.
-/// If the future panics, the callback is invoked with an error instead of being silently dropped.
-/// The body should use its own `callback`/`ctx` variables as normal.
-/// AsyncCallback (fn ptr) and usize are Copy, so the monitor task gets its own copies.
+/// If the future panics BEFORE invoking a completion callback, `callback_err`
+/// fires once. If a panic happens only while dropping values after the callback
+/// already ran (and released Swift's context box), no second callback is fired.
 macro_rules! ffi_spawn {
     ($cb:expr, $ctx:expr, $future:expr) => {{
         let __ffi_cb: AsyncCallback = $cb;
         let __ffi_ctx: usize = $ctx as usize;
-        let __handle = runtime().spawn(AssertUnwindSafe($future).catch_unwind());
-        runtime().spawn(async move {
-            match __handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => callback_err(__ffi_cb, __ffi_ctx, "internal panic"),
-                Err(_) => callback_err(__ffi_cb, __ffi_ctx, "task cancelled"),
+        runtime().spawn(CALLBACK_FIRED.scope(std::cell::Cell::new(false), async move {
+            let __res = AssertUnwindSafe($future).catch_unwind().await;
+            if __res.is_err() && !CALLBACK_FIRED.with(|f| f.get()) {
+                callback_err(__ffi_cb, __ffi_ctx, "internal panic");
             }
-        });
+        }));
     }};
 }
 
@@ -173,7 +175,15 @@ fn stored_result_c_string(
     out_len: *mut usize,
 ) -> *mut c_char {
     if !out_block.is_null() && !out_len.is_null() {
-        match crate::commands::result_block::from_json_rows(data.rows.get()) {
+        unsafe {
+            *out_block = std::ptr::null_mut();
+            *out_len = 0;
+        }
+        let block_res = match data.rows_block.take() {
+            Some(block) => Ok(block),
+            None => crate::commands::result_block::from_json_rows(data.rows.get()),
+        };
+        match block_res {
             Ok(block) => {
                 let (ptr, len) = block_into_raw(block);
                 unsafe {
@@ -227,9 +237,15 @@ unsafe fn c_str_to_option(ptr: *const c_char) -> Option<String> {
     Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
 }
 
+/// Build a NUL-safe `CString`, replacing any interior `\0` bytes rather than
+/// silently truncating the whole message to an empty string.
+fn sanitize_c_string(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "\u{FFFD}")).unwrap_or_default())
+}
+
 /// Allocate a C string from a Rust &str. Caller must free with `pharos_free_string`.
 fn to_c_string(s: &str) -> *mut c_char {
-    CString::new(s).unwrap_or_default().into_raw()
+    sanitize_c_string(s).into_raw()
 }
 
 /// Helper: serialize a value to a JSON C-string.
@@ -267,6 +283,7 @@ fn callback_json<T: serde::Serialize>(cb: AsyncCallback, ctx: usize, value: T) {
             // No interior NUL (serde_json escapes control bytes), so this
             // one terminates the string `strlen` reads.
             buf.push(0);
+            let _ = CALLBACK_FIRED.try_with(|f| f.set(true));
             cb(ctx as *mut std::ffi::c_void, buf.as_ptr() as *const c_char, std::ptr::null());
         }
         Err(e) => {
@@ -278,13 +295,15 @@ fn callback_json<T: serde::Serialize>(cb: AsyncCallback, ctx: usize, value: T) {
 
 /// Invoke a callback with a JSON result. Takes `usize` context to stay Send-safe across awaits.
 fn callback_ok(cb: AsyncCallback, ctx: usize, json: &str) {
-    let c = CString::new(json).unwrap_or_default();
+    let c = sanitize_c_string(json);
+    let _ = CALLBACK_FIRED.try_with(|f| f.set(true));
     cb(ctx as *mut std::ffi::c_void, c.as_ptr(), std::ptr::null());
 }
 
 /// Invoke a callback with an error. Takes `usize` context to stay Send-safe across awaits.
 fn callback_err(cb: AsyncCallback, ctx: usize, error: &str) {
-    let c = CString::new(error).unwrap_or_default();
+    let c = sanitize_c_string(error);
+    let _ = CALLBACK_FIRED.try_with(|f| f.set(true));
     cb(ctx as *mut std::ffi::c_void, std::ptr::null(), c.as_ptr());
 }
 

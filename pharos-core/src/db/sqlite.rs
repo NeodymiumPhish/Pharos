@@ -5,7 +5,16 @@ use crate::models::{AddTagRules, AppSettings, ConnectionConfig, CreateSavedQuery
 
 // ==================== Compression Helpers ====================
 
-pub(crate) fn compress_data(data: &str) -> Result<Vec<u8>, String> {
+/// Safety cap for gzip-decompressed cached result blobs (256 MB).
+const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A stored result's rows, either a raw PRB1 block or legacy JSON text.
+pub enum StoredResultRows {
+    Block(Vec<u8>),
+    Json(String),
+}
+
+pub(crate) fn compress_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -15,24 +24,45 @@ pub(crate) fn compress_data(data: &str) -> Result<Vec<u8>, String> {
     // it outside the store lock. Level 6 saved only 4 MB more at twice that
     // again. Measured 2026-10-23; reading is no slower at any level.
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(3));
-    encoder.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    encoder.write_all(data).map_err(|e| e.to_string())?;
     encoder.finish().map_err(|e| e.to_string())
 }
 
-pub(crate) fn decompress_or_passthrough(data: Vec<u8>) -> Result<String, String> {
+pub(crate) fn compress_data(data: &str) -> Result<Vec<u8>, String> {
+    compress_bytes(data.as_bytes())
+}
+
+pub(crate) fn decompress_bytes_or_passthrough(data: Vec<u8>) -> Result<Vec<u8>, String> {
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        // Gzip compressed data
+        // Gzip compressed data (bounded to prevent decompression bombs).
         use flate2::read::GzDecoder;
         use std::io::Read;
-        let mut decoder = GzDecoder::new(&data[..]);
-        let mut result = String::new();
-        decoder.read_to_string(&mut result).map_err(|e| e.to_string())?;
+        let mut decoder = GzDecoder::new(&data[..]).take(MAX_DECOMPRESSED_BYTES + 1);
+        let mut result = Vec::new();
+        decoder.read_to_end(&mut result).map_err(|e| e.to_string())?;
+        if result.len() as u64 > MAX_DECOMPRESSED_BYTES {
+            return Err("Cached result exceeds the 256 MB safety limit.".to_string());
+        }
         Ok(result)
     } else {
-        // Legacy uncompressed text
-        String::from_utf8(data).map_err(|e| e.to_string())
+        Ok(data)
     }
 }
+
+pub(crate) fn decompress_or_passthrough(data: Vec<u8>) -> Result<String, String> {
+    let bytes = decompress_bytes_or_passthrough(data)?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+fn cutoff_upper_bound(days: u32) -> String {
+    // One-day cushion so mixed timezone offsets or `Z` vs `+00:00` are never
+    // skipped by the sargable B-tree bound; `datetime(...)` enforces exact age.
+    (chrono::Utc::now() - chrono::Duration::days((days as i64).saturating_sub(1)))
+        .format("%Y-%m-%dT23:59:59Z")
+        .to_string()
+}
+
+const DELETE_CHUNK_SIZE: usize = 900;
 
 // ==================== FTS5 Helpers ====================
 
@@ -154,6 +184,11 @@ pub fn results_to_demote(sizes_oldest_first: &[(String, i64)], budget_bytes: i64
 /// Initialize the SQLite database and create tables if they don't exist
 pub fn init_database(app_data_dir: &Path) -> SqliteResult<Connection> {
     std::fs::create_dir_all(app_data_dir).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(app_data_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let db_path = app_data_dir.join("pharos.db");
 
     let conn = Connection::open(&db_path)?;
@@ -170,6 +205,17 @@ pub fn init_database(app_data_dir: &Path) -> SqliteResult<Connection> {
          PRAGMA synchronous=NORMAL;
          PRAGMA busy_timeout=5000;"
     )?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let p = app_data_dir.join(format!("pharos.db{suffix}"));
+            if p.exists() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
 
     create_schema(&conn)?;
 
@@ -1785,19 +1831,25 @@ pub fn delete_saved_query(conn: &Connection, query_id: &str) -> SqliteResult<boo
     Ok(rows_affected > 0)
 }
 
-/// Batch delete saved queries by IDs
+/// Batch delete saved queries by IDs in transaction-wrapped chunks.
 pub fn batch_delete_saved_queries(conn: &Connection, ids: &[String]) -> SqliteResult<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{}", i)).collect();
-    let sql = format!(
-        "DELETE FROM saved_queries WHERE id IN ({})",
-        placeholders.join(", ")
-    );
-    let params: Vec<&dyn rusqlite::ToSql> =
-        ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-    conn.execute(&sql, params.as_slice())
+    let tx = conn.unchecked_transaction()?;
+    let mut total = 0usize;
+    for chunk in ids.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{}", i)).collect();
+        let sql = format!(
+            "DELETE FROM saved_queries WHERE id IN ({})",
+            placeholders.join(", ")
+        );
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        total += tx.execute(&sql, params.as_slice())?;
+    }
+    tx.commit()?;
+    Ok(total)
 }
 
 // ==================== Unified Tags ====================
@@ -1968,20 +2020,43 @@ pub fn load_tags(conn: &Connection) -> SqliteResult<Vec<Tag>> {
         })?
         .collect::<SqliteResult<Vec<_>>>()?;
 
-    heads
+    let mut by_tag: std::collections::HashMap<String, Vec<TagRule>> = std::collections::HashMap::new();
+    let mut rules_stmt = conn.prepare(
+        "SELECT tag_id, id, tuple_values, tuple_key, origin_connection, origin_table, created_at \
+         FROM tag_tuples ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rule_rows = rules_stmt.query_map([], |row| {
+        let tag_id: String = row.get(0)?;
+        let values: String = row.get(2)?;
+        Ok((
+            tag_id,
+            TagRule {
+                id: row.get(1)?,
+                conditions: serde_json::from_str(&values).unwrap_or_default(),
+                tuple_key: row.get(3)?,
+                origin_connection: row.get(4)?,
+                origin_table: row.get(5)?,
+                created_at: row.get(6)?,
+            },
+        ))
+    })?;
+    for row in rule_rows {
+        let (tag_id, rule) = row?;
+        by_tag.entry(tag_id).or_default().push(rule);
+    }
+
+    Ok(heads
         .into_iter()
-        .map(|(id, name, color_index, note, created_at, updated_at)| {
-            Ok(Tag {
-                rules: read_tag_tuples(conn, &id)?,
-                id,
-                name,
-                color_index,
-                note,
-                created_at,
-                updated_at,
-            })
+        .map(|(id, name, color_index, note, created_at, updated_at)| Tag {
+            rules: by_tag.remove(&id).unwrap_or_default(),
+            id,
+            name,
+            color_index,
+            note,
+            created_at,
+            updated_at,
         })
-        .collect()
+        .collect())
 }
 
 /// Change only the fields the payload gives; COALESCE does the "absent field
@@ -2807,6 +2882,16 @@ impl HistoryResultBlobs {
             row_identity: result_row_identity_json.and_then(|s| compress_data(s).ok()),
         }
     }
+
+    /// Compress a result whose rows are already encoded as a binary PRB1 block,
+    /// avoiding JSON serialization and parsing on save and reopen.
+    pub fn compress_block(result_columns_json: &str, result_rows_block: &[u8], result_row_identity_json: Option<&str>) -> Self {
+        HistoryResultBlobs {
+            columns: compress_data(result_columns_json).ok(),
+            rows: compress_bytes(result_rows_block).ok(),
+            row_identity: result_row_identity_json.and_then(|s| compress_data(s).ok()),
+        }
+    }
 }
 
 /// Attach the cached result blobs to a history row that was inserted without
@@ -2851,19 +2936,20 @@ pub fn clear_query_history(conn: &Connection, scope: ClearHistoryScope) -> Sqlit
         ClearHistoryScope::All => conn.execute("DELETE FROM query_history", [])?,
         ClearHistoryScope::OlderThanDays(days) => {
             let cutoff = format!("-{} days", days);
+            let upper = cutoff_upper_bound(days);
             // A row belongs to its workspace's last activity when it has one,
             // and to its own timestamp when it does not (legacy rows). Using
             // `executed_at` for a workspace row would strand old rows under a
             // workspace the user is still using.
             let by_workspace = conn.execute(
                 "DELETE FROM query_history WHERE workspace_id IN
-                     (SELECT id FROM workspaces WHERE datetime(last_activity_at) < datetime('now', ?1))",
-                [&cutoff],
+                     (SELECT id FROM workspaces WHERE last_activity_at <= ?2 AND datetime(last_activity_at) < datetime('now', ?1))",
+                (&cutoff, &upper),
             )?;
             let legacy = conn.execute(
                 "DELETE FROM query_history
-                  WHERE workspace_id IS NULL AND datetime(executed_at) < datetime('now', ?1)",
-                [&cutoff],
+                  WHERE workspace_id IS NULL AND executed_at <= ?2 AND datetime(executed_at) < datetime('now', ?1)",
+                (&cutoff, &upper),
             )?;
             by_workspace + legacy
         }
@@ -2892,12 +2978,13 @@ pub fn count_query_history(conn: &Connection, scope: ClearHistoryScope) -> Sqlit
         ClearHistoryScope::All => conn.query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0))?,
         ClearHistoryScope::OlderThanDays(days) => {
             let cutoff = format!("-{} days", days);
+            let upper = cutoff_upper_bound(days);
             conn.query_row(
                 "SELECT COUNT(*) FROM query_history
                   WHERE (workspace_id IN
-                            (SELECT id FROM workspaces WHERE datetime(last_activity_at) < datetime('now', ?1)))
-                     OR (workspace_id IS NULL AND datetime(executed_at) < datetime('now', ?1))",
-                [&cutoff],
+                            (SELECT id FROM workspaces WHERE last_activity_at <= ?2 AND datetime(last_activity_at) < datetime('now', ?1)))
+                     OR (workspace_id IS NULL AND executed_at <= ?2 AND datetime(executed_at) < datetime('now', ?1))",
+                (&cutoff, &upper),
                 |r| r.get(0),
             )?
         }
@@ -2926,20 +3013,21 @@ pub fn prune_query_history_now(conn: &Connection, policy: HistoryPrunePolicy) ->
         return Ok(());
     }
     if let Some(cutoff) = policy.cutoff_modifier() {
+        let upper = cutoff_upper_bound(policy.retention_days);
         // Drop stale workspaces (by last activity) and their children.
         conn.execute(
             "DELETE FROM query_history WHERE workspace_id IN
-                (SELECT id FROM workspaces WHERE datetime(last_activity_at) < datetime('now', ?1))",
-            [&cutoff],
+                (SELECT id FROM workspaces WHERE last_activity_at <= ?2 AND datetime(last_activity_at) < datetime('now', ?1))",
+            (&cutoff, &upper),
         )?;
         conn.execute(
-            "DELETE FROM workspaces WHERE datetime(last_activity_at) < datetime('now', ?1)",
-            [&cutoff],
+            "DELETE FROM workspaces WHERE last_activity_at <= ?2 AND datetime(last_activity_at) < datetime('now', ?1)",
+            (&cutoff, &upper),
         )?;
         // Drop stale legacy (workspace_id IS NULL) rows by their own executed_at.
         conn.execute(
-            "DELETE FROM query_history WHERE workspace_id IS NULL AND datetime(executed_at) < datetime('now', ?1)",
-            [&cutoff],
+            "DELETE FROM query_history WHERE workspace_id IS NULL AND executed_at <= ?2 AND datetime(executed_at) < datetime('now', ?1)",
+            (&cutoff, &upper),
         )?;
     }
 
@@ -3386,7 +3474,8 @@ pub fn update_result_chart_state(
 /// Duplicate a workspace (new id) including its children and cached blobs.
 /// Returns the new workspace id.
 pub fn duplicate_workspace(conn: &Connection, id: &str) -> SqliteResult<Option<String>> {
-    let exists: bool = conn
+    let tx = conn.unchecked_transaction()?;
+    let exists: bool = tx
         .query_row("SELECT COUNT(*) FROM workspaces WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
         .map(|c| c > 0)
         .unwrap_or(false);
@@ -3395,7 +3484,7 @@ pub fn duplicate_workspace(conn: &Connection, id: &str) -> SqliteResult<Option<S
     }
     let new_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
-    conn.execute(
+    tx.execute(
         "INSERT INTO workspaces
             (id, name, name_is_custom, connection_id, connection_name, editor_text, variables_json, cursor_position, created_at, last_activity_at, cards_json)
          SELECT ?1,
@@ -3405,35 +3494,37 @@ pub fn duplicate_workspace(conn: &Connection, id: &str) -> SqliteResult<Option<S
         (&new_id, &now, id),
     )?;
     // Copy children with fresh ids, preserving order/blobs/metadata.
-    let mut stmt = conn.prepare(
-        "SELECT connection_id, connection_name, sql, row_count, execution_time_ms, executed_at,
-                result_columns, result_rows, schema, column_count, table_names,
-                result_order, color_index, custom_label, chart_view_state_json, raw_sql,
-                line_start, line_end, status, error_message,
-                card_id, card_version, result_row_identity, source, card_notes
-         FROM query_history WHERE workspace_id = ?1 ORDER BY result_order ASC, executed_at ASC",
-    )?;
-    let rows: Vec<_> = stmt
-        .query_map([id], |r| {
-            Ok((
-                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, Option<i64>>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?,
-                r.get::<_, Option<Vec<u8>>>(6)?, r.get::<_, Option<Vec<u8>>>(7)?,
-                r.get::<_, Option<String>>(8)?, r.get::<_, Option<i64>>(9)?, r.get::<_, Option<String>>(10)?,
-                r.get::<_, Option<i64>>(11)?, r.get::<_, Option<i64>>(12)?, r.get::<_, Option<String>>(13)?,
-                r.get::<_, Option<String>>(14)?, r.get::<_, Option<String>>(15)?,
-                r.get::<_, Option<i64>>(16)?, r.get::<_, Option<i64>>(17)?,
-                r.get::<_, String>(18)?, r.get::<_, Option<String>>(19)?,
-                r.get::<_, Option<String>>(20)?, r.get::<_, Option<i64>>(21)?,
-                // Copied as whatever SQLite holds (text, or a compressed blob).
-                r.get::<_, rusqlite::types::Value>(22)?, r.get::<_, Option<String>>(23)?,
-                r.get::<_, Option<String>>(24)?,
-            ))
-        })?
-        .collect::<SqliteResult<Vec<_>>>()?;
-    for row in rows {
-        let child_id = uuid::Uuid::new_v4().to_string();
-        conn.execute(
+    let rows: Vec<_> = {
+        let mut stmt = tx.prepare(
+            "SELECT connection_id, connection_name, sql, row_count, execution_time_ms, executed_at,
+                    result_columns, result_rows, schema, column_count, table_names,
+                    result_order, color_index, custom_label, chart_view_state_json, raw_sql,
+                    line_start, line_end, status, error_message,
+                    card_id, card_version, result_row_identity, source, card_notes
+             FROM query_history WHERE workspace_id = ?1 ORDER BY result_order ASC, executed_at ASC",
+        )?;
+        let mapped = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?,
+                    r.get::<_, Option<Vec<u8>>>(6)?, r.get::<_, Option<Vec<u8>>>(7)?,
+                    r.get::<_, Option<String>>(8)?, r.get::<_, Option<i64>>(9)?, r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<i64>>(11)?, r.get::<_, Option<i64>>(12)?, r.get::<_, Option<String>>(13)?,
+                    r.get::<_, Option<String>>(14)?, r.get::<_, Option<String>>(15)?,
+                    r.get::<_, Option<i64>>(16)?, r.get::<_, Option<i64>>(17)?,
+                    r.get::<_, String>(18)?, r.get::<_, Option<String>>(19)?,
+                    r.get::<_, Option<String>>(20)?, r.get::<_, Option<i64>>(21)?,
+                    // Copied as whatever SQLite holds (text, or a compressed blob).
+                    r.get::<_, rusqlite::types::Value>(22)?, r.get::<_, Option<String>>(23)?,
+                    r.get::<_, Option<String>>(24)?,
+                ))
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        mapped
+    };
+    {
+        let mut insert = tx.prepare(
             "INSERT INTO query_history
                 (id, connection_id, connection_name, sql, row_count, execution_time_ms, executed_at,
                  result_columns, result_rows, schema, column_count, table_names,
@@ -3441,15 +3532,19 @@ pub fn duplicate_workspace(conn: &Connection, id: &str) -> SqliteResult<Option<S
                  line_start, line_end, status, error_message,
                  card_id, card_version, result_row_identity, source, card_notes)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
-            rusqlite::params![
+        )?;
+        for row in rows {
+            let child_id = uuid::Uuid::new_v4().to_string();
+            insert.execute(rusqlite::params![
                 child_id, row.0, row.1, row.2, row.3, row.4, row.5,
                 row.6, row.7, row.8, row.9, row.10,
                 new_id, row.11, row.12, row.13, row.14, row.15,
                 row.16, row.17, row.18, row.19,
                 row.20, row.21, row.22, row.23, row.24,
-            ],
-        )?;
+            ])?;
+        }
     }
+    tx.commit()?;
     Ok(Some(new_id))
 }
 
@@ -3538,19 +3633,25 @@ pub fn delete_query_history_entry(conn: &Connection, entry_id: &str) -> SqliteRe
     Ok(rows_affected > 0)
 }
 
-/// Batch delete query history entries by IDs
+/// Batch delete query history entries by IDs in transaction-wrapped chunks.
 pub fn batch_delete_query_history_entries(conn: &Connection, ids: &[String]) -> SqliteResult<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{}", i)).collect();
-    let sql = format!(
-        "DELETE FROM query_history WHERE id IN ({})",
-        placeholders.join(", ")
-    );
-    let params: Vec<&dyn rusqlite::ToSql> =
-        ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-    conn.execute(&sql, params.as_slice())
+    let tx = conn.unchecked_transaction()?;
+    let mut total = 0usize;
+    for chunk in ids.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{}", i)).collect();
+        let sql = format!(
+            "DELETE FROM query_history WHERE id IN ({})",
+            placeholders.join(", ")
+        );
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        total += tx.execute(&sql, params.as_slice())?;
+    }
+    tx.commit()?;
+    Ok(total)
 }
 
 /// Load cached result data for a specific history entry (decompresses if gzip-compressed).
@@ -3585,11 +3686,11 @@ pub fn get_query_history_result_blobs(
     }
 }
 
-/// Decompress the blobs `get_query_history_result_blobs` read. Needs no
-/// connection, so it runs outside the metadata lock.
-pub fn decode_query_history_result(
+/// Decompress the blobs `get_query_history_result_blobs` read, keeping PRB1
+/// row blocks intact without converting them to JSON. Needs no connection.
+pub fn decode_query_history_result_raw(
     (columns_raw, rows_raw, identity_raw): (Vec<u8>, Vec<u8>, Option<Vec<u8>>),
-) -> SqliteResult<(String, String, Option<String>)> {
+) -> SqliteResult<(String, StoredResultRows, Option<String>)> {
     let bad_data = |e: String| {
         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -3597,10 +3698,36 @@ pub fn decode_query_history_result(
         )))
     };
     let columns = decompress_or_passthrough(columns_raw).map_err(bad_data)?;
-    let rows_str = decompress_or_passthrough(rows_raw).map_err(bad_data)?;
+    let rows_bytes = decompress_bytes_or_passthrough(rows_raw).map_err(bad_data)?;
+    let rows = if rows_bytes.starts_with(b"PRB1") {
+        StoredResultRows::Block(rows_bytes)
+    } else {
+        StoredResultRows::Json(String::from_utf8(rows_bytes).map_err(|e| bad_data(e.to_string()))?)
+    };
     let identity = identity_raw
         .map(|raw| decompress_or_passthrough(raw).map_err(bad_data))
         .transpose()?;
+    Ok((columns, rows, identity))
+}
+
+/// Decompress the blobs `get_query_history_result_blobs` read into JSON text.
+/// Transparently converts stored PRB1 blocks to JSON for legacy callers/tests.
+pub fn decode_query_history_result(
+    blobs: (Vec<u8>, Vec<u8>, Option<Vec<u8>>),
+) -> SqliteResult<(String, String, Option<String>)> {
+    let bad_data = |e: String| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            e,
+        )))
+    };
+    let (columns, rows, identity) = decode_query_history_result_raw(blobs)?;
+    let rows_str = match rows {
+        StoredResultRows::Json(s) => s,
+        StoredResultRows::Block(block) => {
+            crate::commands::result_block::to_json_rows(&block).map_err(bad_data)?
+        }
+    };
     Ok((columns, rows_str, identity))
 }
 

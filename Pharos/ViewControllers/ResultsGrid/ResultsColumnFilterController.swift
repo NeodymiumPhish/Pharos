@@ -69,21 +69,80 @@ class ResultsColumnFilterController {
         }
     }
 
+    private struct PreparedFilter {
+        let colIdx: Int
+        let filter: ColumnFilter
+        let category: PGTypeCategory
+        let anyOfSet: Set<String>?
+        let numericVal: Double?
+        let numericVal2: Double?
+        let numericAnyOf: [Double]?
+        let lowercasedVal: String
+        let lowercasedAnyOf: [String]?
+        let isInterval: Bool
+        let rangeLo: Double?
+        let rangeHi: Double?
+        let strLo: String?
+        let strHi: String?
+
+        init(colIdx: Int, filter: ColumnFilter, category: PGTypeCategory) {
+            self.colIdx = colIdx
+            self.filter = filter
+            self.category = category
+            self.anyOfSet = filter.op == .isAnyOf ? Set(filter.values ?? []) : nil
+            let n1 = Double(filter.value)
+            let n2 = filter.value2.flatMap(Double.init)
+            self.numericVal = n1
+            self.numericVal2 = n2
+            if category == .numeric && filter.op == .containsAnyOf, let vals = filter.values {
+                self.numericAnyOf = vals.compactMap(Double.init)
+            } else {
+                self.numericAnyOf = nil
+            }
+            self.lowercasedVal = filter.value.lowercased()
+            if filter.op == .containsAnyOf || filter.op == .notContainsAnyOf, let vals = filter.values {
+                self.lowercasedAnyOf = vals.map { $0.lowercased() }
+            } else {
+                self.lowercasedAnyOf = nil
+            }
+            self.isInterval = filter.dataType.lowercased() == "interval"
+            if let n1, let n2 {
+                self.rangeLo = min(n1, n2)
+                self.rangeHi = max(n1, n2)
+            } else {
+                self.rangeLo = nil
+                self.rangeHi = nil
+            }
+            if let v2 = filter.value2 {
+                self.strLo = min(filter.value, v2)
+                self.strHi = max(filter.value, v2)
+            } else {
+                self.strLo = nil
+                self.strHi = nil
+            }
+        }
+    }
+
+    private func prepareFilters(_ filters: [String: ColumnFilter], categories: [PGTypeCategory]) -> [PreparedFilter] {
+        filters.compactMap { colId, filter in
+            guard let idx = colIndex(from: colId) else { return nil }
+            let category = idx < categories.count ? categories[idx] : .string
+            return PreparedFilter(colIdx: idx, filter: filter, category: category)
+        }
+    }
+
     /// Non-mutating: the subset of `inputDisplayRows` passing an explicit filter
     /// set (independent of `activeFilters`). Used to preview which loaded rows a
     /// chart selection matches, using the same evaluation the grid commit uses.
     func matchingRows(_ filters: [String: ColumnFilter], inputDisplayRows: [Int]) -> [Int] {
         guard let delegate = delegate, !filters.isEmpty else { return inputDisplayRows }
         let rows = delegate.filterableRows
-        let categories = delegate.filterableColumnCategories
-        var anyOfSets: [String: Set<String>] = [:]
-        for (colId, filter) in filters where filter.op == .isAnyOf { anyOfSets[colId] = Set(filter.values ?? []) }
+        let prepared = prepareFilters(filters, categories: delegate.filterableColumnCategories)
+        guard !prepared.isEmpty else { return inputDisplayRows }
         return inputDisplayRows.filter { rowIdx in
-            for (colId, filter) in filters {
-                guard let idx = colIndex(from: colId) else { continue }
-                let category = idx < categories.count ? categories[idx] : .string
-                let value = rows.string(rowIdx, idx)
-                if !evaluate(filter: filter, value: value, category: category, preparedAnyOf: anyOfSets[colId]) { return false }
+            for pf in prepared {
+                let value = rows.string(rowIdx, pf.colIdx)
+                if !evaluate(pf, value: value) { return false }
             }
             return true
         }
@@ -126,15 +185,15 @@ class ResultsColumnFilterController {
             $0.key != colId && !TagFunnel.isTagFilter(columnId: $0.key)
         }
 
+        let preparedOthers = prepareFilters(otherFilters, categories: categories)
+
         var tallies: [String: Tally] = [:]
 
         for row in 0..<rows.rowCount {
             // Does this row pass every OTHER column's filter?
             var passes = true
-            for (fColId, filter) in otherFilters {
-                guard let fIdx = colIndex(from: fColId) else { continue }
-                let fCat = fIdx < categories.count ? categories[fIdx] : .string
-                if !evaluate(filter: filter, value: rows.string(row, fIdx), category: fCat) { passes = false; break }
+            for pf in preparedOthers {
+                if !evaluate(pf, value: rows.string(row, pf.colIdx)) { passes = false; break }
             }
 
             let key: String
@@ -183,8 +242,8 @@ class ResultsColumnFilterController {
 
     /// `value` is the cell's text, nil for a SQL NULL (and for a column past
     /// the last one).
-    private func evaluate(filter: ColumnFilter, value: String?, category: PGTypeCategory,
-                          preparedAnyOf: Set<String>? = nil) -> Bool {
+    private func evaluate(_ pf: PreparedFilter, value: String?) -> Bool {
+        let filter = pf.filter
         switch filter.op {
         case .isNull:
             return value == nil
@@ -195,7 +254,7 @@ class ResultsColumnFilterController {
         case .isFalse:
             return boolValue(value) == false
         case .isAnyOf:
-            let set = preparedAnyOf ?? Set(filter.values ?? [])
+            let set = pf.anyOfSet ?? []
             guard let value, !value.isEmpty else { return set.contains(ColumnFilter.blanksSentinel) }
             return set.contains(value)
         default:
@@ -205,33 +264,30 @@ class ResultsColumnFilterController {
         // Remaining operators require a non-null value
         guard let value else { return false }
 
-        switch category {
+        switch pf.category {
         case .numeric:
-            return evaluateNumeric(filter: filter, value: value)
+            return evaluateNumeric(pf, value: value)
         case .boolean:
-            return evaluateText(filter: filter, value: value)
+            return evaluateText(pf, value: value)
         case .temporal:
-            return evaluateTemporal(filter: filter, value: value)
+            return evaluateTemporal(pf, value: value)
         default:
-            return evaluateText(filter: filter, value: value)
+            return evaluateText(pf, value: value)
         }
     }
 
-    private func evaluateNumeric(filter: ColumnFilter, value: String) -> Bool {
+    private func evaluateNumeric(_ pf: PreparedFilter, value: String) -> Bool {
         // Multi-value: match if cell value equals any of the provided values
-        if filter.op == .containsAnyOf {
-            guard let cellNum = Double(value), let vals = filter.values else { return false }
-            return vals.contains { Double($0) == cellNum }
+        if pf.filter.op == .containsAnyOf {
+            guard let cellNum = Double(value), let nums = pf.numericAnyOf else { return false }
+            return nums.contains(cellNum)
         }
 
-        guard let cellNum = Double(value) else {
-            return evaluateText(filter: filter, value: value)
-        }
-        guard let filterNum = Double(filter.value) else {
-            return evaluateText(filter: filter, value: value)
+        guard let cellNum = Double(value), let filterNum = pf.numericVal else {
+            return evaluateText(pf, value: value)
         }
 
-        switch filter.op {
+        switch pf.filter.op {
         case .equals: return cellNum == filterNum
         case .notEquals: return cellNum != filterNum
         case .lessThan: return cellNum < filterNum
@@ -239,72 +295,64 @@ class ResultsColumnFilterController {
         case .greaterThan: return cellNum > filterNum
         case .greaterOrEqual: return cellNum >= filterNum
         case .between:
-            guard let v2 = filter.value2, let filterNum2 = Double(v2) else { return false }
-            let lo = min(filterNum, filterNum2)
-            let hi = max(filterNum, filterNum2)
+            guard let lo = pf.rangeLo, let hi = pf.rangeHi else { return false }
             return cellNum >= lo && cellNum <= hi
         default:
-            return evaluateText(filter: filter, value: value)
+            return evaluateText(pf, value: value)
         }
     }
 
-    private func evaluateTemporal(filter: ColumnFilter, value cellStr: String) -> Bool {
-
+    private func evaluateTemporal(_ pf: PreparedFilter, value cellStr: String) -> Bool {
         // Interval comparison — compare by total seconds
-        if filter.dataType.lowercased() == "interval" {
+        if pf.isInterval {
             guard let cellSec = intervalToSeconds(cellStr) else { return false }
 
-            switch filter.op {
+            switch pf.filter.op {
             case .equals:
-                guard let fSec = Double(filter.value) else { return false }
+                guard let fSec = pf.numericVal else { return false }
                 return cellSec == fSec
             case .lessThan:
-                guard let fSec = Double(filter.value) else { return false }
+                guard let fSec = pf.numericVal else { return false }
                 return cellSec < fSec
             case .lessOrEqual:
-                guard let fSec = Double(filter.value) else { return false }
+                guard let fSec = pf.numericVal else { return false }
                 return cellSec <= fSec
             case .greaterThan:
-                guard let fSec = Double(filter.value) else { return false }
+                guard let fSec = pf.numericVal else { return false }
                 return cellSec > fSec
             case .greaterOrEqual:
-                guard let fSec = Double(filter.value) else { return false }
+                guard let fSec = pf.numericVal else { return false }
                 return cellSec >= fSec
             case .between:
-                guard let fSec = Double(filter.value),
-                      let v2 = filter.value2, let fSec2 = Double(v2) else { return false }
-                let lo = min(fSec, fSec2)
-                let hi = max(fSec, fSec2)
+                guard let lo = pf.rangeLo, let hi = pf.rangeHi else { return false }
                 return cellSec >= lo && cellSec <= hi
             default:
-                return evaluateText(filter: filter, value: cellStr)
+                return evaluateText(pf, value: cellStr)
             }
         }
 
         // Non-interval temporal — ISO string comparison (sorts lexicographically)
-        let filterStr = filter.value
+        let filterStr = pf.filter.value
 
-        switch filter.op {
+        switch pf.filter.op {
         case .equals: return cellStr == filterStr
         case .lessThan: return cellStr < filterStr
         case .lessOrEqual: return cellStr <= filterStr
         case .greaterThan: return cellStr > filterStr
         case .greaterOrEqual: return cellStr >= filterStr
         case .between:
-            guard let v2 = filter.value2 else { return false }
-            let lo = min(filterStr, v2)
-            let hi = max(filterStr, v2)
+            guard let lo = pf.strLo, let hi = pf.strHi else { return false }
             return cellStr >= lo && cellStr <= hi
         default:
-            return evaluateText(filter: filter, value: cellStr)
+            return evaluateText(pf, value: cellStr)
         }
     }
 
-    private func evaluateText(filter: ColumnFilter, value: String) -> Bool {
+    private func evaluateText(_ pf: PreparedFilter, value: String) -> Bool {
         let cellStr = value.lowercased()
-        let filterStr = filter.value.lowercased()
+        let filterStr = pf.lowercasedVal
 
-        switch filter.op {
+        switch pf.filter.op {
         case .contains: return cellStr.contains(filterStr)
         case .notContains: return !cellStr.contains(filterStr)
         case .startsWith: return cellStr.hasPrefix(filterStr)
@@ -312,16 +360,22 @@ class ResultsColumnFilterController {
         case .equals: return cellStr == filterStr
         case .notEquals: return cellStr != filterStr
         case .containsAnyOf:
-            guard let vals = filter.values else { return false }
-            return vals.contains { cellStr.contains($0.lowercased()) }
+            guard let vals = pf.lowercasedAnyOf else { return false }
+            return vals.contains { cellStr.contains($0) }
         case .notContainsAnyOf:
-            guard let vals = filter.values else { return true }
-            return !vals.contains { cellStr.contains($0.lowercased()) }
+            guard let vals = pf.lowercasedAnyOf else { return true }
+            return !vals.contains { cellStr.contains($0) }
         default: return true
         }
     }
 
     // MARK: - Interval Parsing
+
+    private static let intervalUnitRegexes: [(regex: NSRegularExpression, multiplier: Double)] = [
+        (try! NSRegularExpression(pattern: "(-?\\d+)\\s+years?"), 365.25 * 86400),
+        (try! NSRegularExpression(pattern: "(-?\\d+)\\s+mons?"), 30 * 86400),
+        (try! NSRegularExpression(pattern: "(-?\\d+)\\s+days?"), 86400),
+    ]
 
     /// Parses PostgreSQL interval display formats into total seconds.
     /// Handles: "HH:MM:SS", "N days HH:MM:SS", "N years N mons N days HH:MM:SS", etc.
@@ -333,23 +387,15 @@ class ResultsColumnFilterController {
         let negative = remaining.hasPrefix("-")
         if negative { remaining = String(remaining.dropFirst()).trimmingCharacters(in: .whitespaces) }
 
-        // Extract "N years", "N mons", "N days" components
-        let unitPatterns: [(String, Double)] = [
-            ("years?", 365.25 * 86400),
-            ("mons?", 30 * 86400),
-            ("days?", 86400),
-        ]
-
-        for (pattern, multiplier) in unitPatterns {
-            if let range = remaining.range(of: "(-?\\d+)\\s+\(pattern)", options: .regularExpression) {
-                let match = String(remaining[range])
-                if let numRange = match.range(of: "-?\\d+", options: .regularExpression) {
-                    if let num = Double(match[numRange]) {
-                        totalSeconds += num * multiplier
-                    }
-                }
-                remaining = remaining.replacingCharacters(in: range, with: "")
-                    .trimmingCharacters(in: .whitespaces)
+        for (regex, multiplier) in Self.intervalUnitRegexes {
+            let fullRange = NSRange(remaining.startIndex..<remaining.endIndex, in: remaining)
+            if let match = regex.firstMatch(in: remaining, options: [], range: fullRange),
+               let numRange = Range(match.range(at: 1), in: remaining),
+               let matchRange = Range(match.range, in: remaining),
+               let num = Double(remaining[numRange]) {
+                totalSeconds += num * multiplier
+                remaining.removeSubrange(matchRange)
+                remaining = remaining.trimmingCharacters(in: .whitespaces)
             }
         }
 

@@ -59,7 +59,9 @@ enum Diagnostics {
         let fm = FileManager.default
         guard let library = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else { return nil }
         let dir = library.appendingPathComponent("Logs/Pharos", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+        chmod(dir.path, 0o700)
         return dir
     }
 
@@ -71,6 +73,7 @@ enum Diagnostics {
         let url = dir.appendingPathComponent(name)
         do {
             try json.write(to: url, options: .atomic)
+            chmod(url.path, 0o600)
             Log.ui.info("Wrote a MetricKit payload to \(name, privacy: .public)")
         } catch {
             Log.ui.error("Could not write a MetricKit payload: \(error.localizedDescription, privacy: .public)")

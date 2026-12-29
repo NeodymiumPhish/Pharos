@@ -96,9 +96,9 @@ enum SQLListFormatter {
             if quote {
                 switch quoteStyle {
                 case .single:
-                    value = "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+                    value = "'" + value.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
                 case .double:
-                    value = "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                    value = "\"" + value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
                 case .none:
                     break  // unreachable: `quote` is false for .none
                 }
@@ -120,7 +120,7 @@ enum SQLListFormatter {
         guard t.count >= 2 else { return t }
         if t.hasPrefix("'") && t.hasSuffix("'") {
             t = String(t.dropFirst().dropLast())
-            t = t.replacingOccurrences(of: "''", with: "'")
+            t = t.replacingOccurrences(of: "''", with: "'", options: .literal)
         } else if t.hasPrefix("\"") && t.hasSuffix("\"") {
             t = String(t.dropFirst().dropLast())
         }

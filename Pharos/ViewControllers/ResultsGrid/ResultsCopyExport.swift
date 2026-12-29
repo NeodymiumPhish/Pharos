@@ -169,10 +169,28 @@ class ResultsCopyExport: NSObject {
     /// there is" — the second must NOT fall through to the row path, or asking
     /// for the tagged rows of a chosen block would silently copy the tagged
     /// rows of the whole visible result instead: the opposite of narrowing.
-    private enum CellRangeGather {
+    /// Snapshot of indices and immutable table storage taken on the main thread
+    /// so copying large selections never materializes per-cell Strings on main.
+    private struct CopySelectionSnapshot {
+        let columnNames: [String]
+        let columnIndices: [Int]
+        let rowIndices: [Int]
+        let table: ResultTable
+        let includeHeaders: Bool
+
+        func materialize() -> CopyData {
+            let rowData = rowIndices.map { dataIdx in
+                columnIndices.map { table.string(dataIdx, $0) }
+            }
+            return CopyData(columnNames: columnNames, columnIndices: columnIndices,
+                            rows: rowData, includeHeaders: includeHeaders)
+        }
+    }
+
+    private enum CellRangeGather<T> {
         case none
         case scopedOut
-        case data(CopyData)
+        case data(T)
     }
 
     /// Which table columns copy, export, share and drag carry: the data
@@ -183,8 +201,8 @@ class ResultsCopyExport: NSObject {
         column.identifier.rawValue != "__rownum__" && !column.isHidden
     }
 
-    /// Gathers data from the selected cell range.
-    private func gatherCellRangeData() -> CellRangeGather {
+    /// Gathers a lightweight snapshot from the selected cell range.
+    private func gatherCellRangeSnapshot() -> CellRangeGather<CopySelectionSnapshot> {
         guard let selection = cellSelection, let range = selection.selectedRange else { return .none }
 
         let tableCols = tableView.tableColumns
@@ -201,7 +219,7 @@ class ResultsCopyExport: NSObject {
         let displayNames = resolved.map(\.name)
         let indices = resolved.map(\.index)
 
-        var rowData: [[String?]] = []
+        var rowIndices: [Int] = []
         var droppedByScope = false
         for row in range.topLeft.row...range.bottomRight.row {
             guard row >= 0, row < displayRows.count else { continue }
@@ -212,22 +230,23 @@ class ResultsCopyExport: NSObject {
                 droppedByScope = true
                 continue
             }
-            rowData.append(indices.map { rows.string(dataIdx, $0) })
+            rowIndices.append(dataIdx)
         }
 
         // An out-of-bounds range still reports `.none` and keeps its old
         // fall-through; only the scope may end the action here.
-        guard !rowData.isEmpty else { return droppedByScope ? .scopedOut : .none }
-        return .data(CopyData(columnNames: displayNames, columnIndices: indices,
-                              rows: rowData, includeHeaders: includeHeaders))
+        guard !rowIndices.isEmpty else { return droppedByScope ? .scopedOut : .none }
+        return .data(CopySelectionSnapshot(columnNames: displayNames, columnIndices: indices,
+                                           rowIndices: rowIndices, table: rows,
+                                           includeHeaders: includeHeaders))
     }
 
-    /// Gathers data for copy/export. Uses selected rows if any, otherwise all displayed rows.
-    func gatherData() -> CopyData? {
-        // If a cell range is selected, use that instead of row-based selection
-        switch gatherCellRangeData() {
-        case .data(let cellRangeData):
-            return cellRangeData
+    /// Gathers a lightweight snapshot for background copy/export without
+    /// allocating per-cell Strings on the main thread.
+    private func gatherSnapshot() -> CopySelectionSnapshot? {
+        switch gatherCellRangeSnapshot() {
+        case .data(let cellRangeSnapshot):
+            return cellRangeSnapshot
         case .scopedOut:
             // Terminal, and audible: ⌘C and the context menu show no caption,
             // so a silent nil would be indistinguishable from a copy that
@@ -252,27 +271,34 @@ class ResultsCopyExport: NSObject {
         let displayNames = resolved.map(\.name)
         let indices = resolved.map(\.index)
 
-        var rowData: [[String?]] = []
+        var rowIndices: [Int] = []
 
         if !selectedRows.isEmpty {
+            rowIndices.reserveCapacity(selectedRows.count)
             for row in selectedRows {
                 guard row < displayRows.count,
                       TagCopyScope.include(dataRow: displayRows[row], taggedOnly: taggedOnly,
                                            taggedRows: taggedRows) else { continue }
-                let dataIdx = displayRows[row]
-                rowData.append(indices.map { rows.string(dataIdx, $0) })
+                rowIndices.append(displayRows[row])
             }
         } else {
+            rowIndices.reserveCapacity(displayRows.count)
             for row in 0..<displayRows.count {
                 guard TagCopyScope.include(dataRow: displayRows[row], taggedOnly: taggedOnly,
                                            taggedRows: taggedRows) else { continue }
-                let dataIdx = displayRows[row]
-                rowData.append(indices.map { rows.string(dataIdx, $0) })
+                rowIndices.append(displayRows[row])
             }
         }
 
-        guard !rowData.isEmpty else { return nil }
-        return CopyData(columnNames: displayNames, columnIndices: indices, rows: rowData, includeHeaders: includeHeaders)
+        guard !rowIndices.isEmpty else { return nil }
+        return CopySelectionSnapshot(columnNames: displayNames, columnIndices: indices,
+                                     rowIndices: rowIndices, table: rows,
+                                     includeHeaders: includeHeaders)
+    }
+
+    /// Gathers data for copy/export. Uses selected rows if any, otherwise all displayed rows.
+    func gatherData() -> CopyData? {
+        gatherSnapshot()?.materialize()
     }
 
     // MARK: - Selection Summary
@@ -380,14 +406,15 @@ class ResultsCopyExport: NSObject {
     /// spreadsheet or a table-aware editor lands as a table even when the
     /// analyst picked "Copy as SQL INSERT"), and `.html` is a plain `<table>` for
     /// apps that prefer rich text (Mail, Notes, a browser's editable field).
-    private func copyOnBackground(_ format: @escaping (CopyData) -> String) {
-        guard let data = gatherData() else { return }
+    private func copyOnBackground(isTSV: Bool = false, _ format: @escaping (CopyData) -> String) {
+        guard let snapshot = gatherSnapshot() else { return }
         // Read on the main thread, where it is written, and carried into the
         // background block as a value.
         let richText = writesRichText
         DispatchQueue.global(qos: .userInitiated).async {
+            let data = snapshot.materialize()
             let text = format(data)
-            let tabularText = Self.tsvText(data: data)
+            let tabularText = isTSV ? text : Self.tsvText(data: data)
             let html = richText ? Self.htmlTable(data: data, includeHeaders: data.includeHeaders) : nil
             DispatchQueue.main.async {
                 let item = NSPasteboardItem()
@@ -401,7 +428,7 @@ class ResultsCopyExport: NSObject {
     }
 
     @objc func copyAsTSV(_: Any?) {
-        copyOnBackground { data in Self.tsvText(data: data) }
+        copyOnBackground(isTSV: true) { data in Self.tsvText(data: data) }
     }
 
     /// The TSV text for a whole `CopyData` payload: rows joined by tabs, one
@@ -465,11 +492,11 @@ class ResultsCopyExport: NSObject {
                 let category = colIdx < categories.count ? categories[colIdx] : .string
                 switch category {
                 case .numeric:
-                    return val
+                    return Self.sqlNumericLiteral(val)
                 case .boolean:
                     return Self.sqlBooleanLiteral(val)
                 default:
-                    return "'\(val.replacingOccurrences(of: "'", with: "''"))'"
+                    return "'\(val.replacingOccurrences(of: "'", with: "''", options: .literal))'"
                 }
             }
             return "INSERT INTO table_name (\(colList)) VALUES (\(values.joined(separator: ", ")));"
@@ -503,9 +530,12 @@ class ResultsCopyExport: NSObject {
         let _ = data.includeHeaders
 
         let colList = data.columnNames.map { quotedSqlIdentifier($0) }.joined(separator: ", ")
+        let safeTypes = data.columnIndices.map { colIdx in
+            Self.safeSqlTypeCast(colIdx < columns.count ? columns[colIdx].dataType : "text")
+        }
         let valueRows = data.rows.enumerated().map { (rowIdx, row) in
-            let values = zip(data.columnIndices, row).map { (colIdx, val) -> String in
-                let pgType = colIdx < columns.count ? columns[colIdx].dataType : "text"
+            let values = zip(zip(data.columnIndices, safeTypes), row).map { (meta, val) -> String in
+                let (colIdx, pgType) = meta
                 // NULLs in row 0 still need the type cast — otherwise PG has
                 // nothing to anchor type inference on for that column and
                 // mixed-type unification across rows can fail downstream.
@@ -516,11 +546,11 @@ class ResultsCopyExport: NSObject {
                 let literal: String
                 switch category {
                 case .numeric:
-                    literal = val
+                    literal = Self.sqlNumericLiteral(val)
                 case .boolean:
                     literal = Self.sqlBooleanLiteral(val)
                 default:
-                    literal = "'\(val.replacingOccurrences(of: "'", with: "''"))'"
+                    literal = "'\(val.replacingOccurrences(of: "'", with: "''", options: .literal))'"
                 }
                 // Cast on first row so PG infers types for the rest. Boolean
                 // literals already type themselves via the TRUE/FALSE keyword
@@ -537,6 +567,69 @@ class ResultsCopyExport: NSObject {
         return "WITH cte(\(colList)) AS (\n  VALUES\n\(valueRows.joined(separator: ",\n"))\n)\nSELECT * FROM cte;"
     }
 
+    /// Emit numeric values unquoted only when they match a strict SQL numeric
+    /// literal; otherwise quote them as strings so hostile cell data cannot
+    /// inject SQL.
+    private static func sqlNumericLiteral(_ val: String) -> String {
+        let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "'\(val.replacingOccurrences(of: "'", with: "''", options: .literal))'"
+        }
+        var idx = trimmed.startIndex
+        if trimmed[idx] == "+" || trimmed[idx] == "-" {
+            idx = trimmed.index(after: idx)
+        }
+        var digitsBeforeDot = 0
+        var digitsAfterDot = 0
+        var sawDot = false
+        var sawExp = false
+        var digitsInExp = 0
+        var valid = idx < trimmed.endIndex
+        while valid && idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            if ch.isASCII && ch.isNumber {
+                if sawExp { digitsInExp += 1 }
+                else if sawDot { digitsAfterDot += 1 }
+                else { digitsBeforeDot += 1 }
+            } else if ch == "." && !sawDot && !sawExp {
+                sawDot = true
+            } else if (ch == "e" || ch == "E") && !sawExp && (digitsBeforeDot > 0 || digitsAfterDot > 0) {
+                sawExp = true
+                let next = trimmed.index(after: idx)
+                if next < trimmed.endIndex && (trimmed[next] == "+" || trimmed[next] == "-") {
+                    idx = next
+                }
+            } else {
+                valid = false
+            }
+            idx = trimmed.index(after: idx)
+        }
+        if valid && (digitsBeforeDot > 0 || digitsAfterDot > 0) && (!sawExp || digitsInExp > 0) {
+            return trimmed
+        }
+        return "'\(val.replacingOccurrences(of: "'", with: "''", options: .literal))'"
+    }
+
+    /// Guard interpolated `::type` casts in SQL WITH statements against comments
+    /// or multi-statement characters in unexpected column metadata.
+    private static func safeSqlTypeCast(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty,
+              !t.contains(";"),
+              !t.contains("--"),
+              !t.contains("/*"),
+              t.unicodeScalars.allSatisfy({
+                  let v = $0.value
+                  return (v >= 0x30 && v <= 0x39)
+                      || (v >= 0x41 && v <= 0x5A)
+                      || (v >= 0x61 && v <= 0x7A)
+                      || "_ .\"[](),".unicodeScalars.contains($0)
+              }) else {
+            return "text"
+        }
+        return t
+    }
+
     /// Normalize a string from a boolean-typed column to a SQL boolean literal.
     /// PostgreSQL surfaces booleans through its text protocol as "t"/"f", which
     /// display nicely in the grid but are bare identifiers when emitted into
@@ -548,7 +641,7 @@ class ResultsCopyExport: NSObject {
         case "t", "true", "y", "yes", "on", "1": return "TRUE"
         case "f", "false", "n", "no", "off", "0": return "FALSE"
         default:
-            let escaped = val.replacingOccurrences(of: "'", with: "''")
+            let escaped = val.replacingOccurrences(of: "'", with: "''", options: .literal)
             return "'\(escaped)'::boolean"
         }
     }
@@ -559,7 +652,7 @@ class ResultsCopyExport: NSObject {
             // mechanic with SQL identifier quoting but is a separate domain:
             // exported bytes must stay exact, so it keeps its own quoting and
             // must not track changes to the SQL quoter.
-            return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
         }
         return s
     }
@@ -571,7 +664,7 @@ class ResultsCopyExport: NSObject {
     static func tsvField(_ s: String?) -> String {
         guard let s else { return "" }
         if s.contains("\t") || s.contains("\n") || s.contains("\r") || s.contains("\"") {
-            return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
         }
         return s
     }
@@ -581,20 +674,20 @@ class ResultsCopyExport: NSObject {
     /// can carry.
     static func markdownField(_ s: String?) -> String {
         guard let s else { return "" }
-        return s.replacingOccurrences(of: "|", with: "\\|")
-            .replacingOccurrences(of: "\r\n", with: "<br>")
-            .replacingOccurrences(of: "\n", with: "<br>")
-            .replacingOccurrences(of: "\r", with: "<br>")
+        return s.replacingOccurrences(of: "|", with: "\\|", options: .literal)
+            .replacingOccurrences(of: "\r\n", with: "<br>", options: .literal)
+            .replacingOccurrences(of: "\n", with: "<br>", options: .literal)
+            .replacingOccurrences(of: "\r", with: "<br>", options: .literal)
     }
 
     /// Escape the four characters that would otherwise be read as markup:
     /// `&` first (so it doesn't double-escape the entities this just wrote),
     /// then `<`, `>` and `"`.
     static func htmlEscape(_ s: String) -> String {
-        s.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
+        s.replacingOccurrences(of: "&", with: "&amp;", options: .literal)
+            .replacingOccurrences(of: "<", with: "&lt;", options: .literal)
+            .replacingOccurrences(of: ">", with: "&gt;", options: .literal)
+            .replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
     }
 
     /// A plain `<table>` for the `.html` pasteboard representation every copy
@@ -682,15 +775,21 @@ class ResultsCopyExport: NSObject {
     /// A file, not a string, so Mail attaches it and AirDrop sends it as a
     /// document; the CSV goes through the same `csvText` as Copy and Export.
     @objc private func shareResults(_: Any?) {
-        guard let data = gatherData() else { return }
+        guard let snapshot = gatherSnapshot() else { return }
         activePopover?.close()
         activePopover = nil
         let folder = Self.shareFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let url = folder.appendingPathComponent("Results.csv")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try Self.csvText(data: data).write(to: url, atomically: true, encoding: .utf8)
+                try FileManager.default.createDirectory(at: Self.shareFolder, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                chmod(Self.shareFolder.path, 0o700)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                chmod(folder.path, 0o700)
+                try Self.csvText(data: snapshot.materialize()).write(to: url, atomically: true, encoding: .utf8)
+                chmod(url.path, 0o600)
             } catch {
                 DispatchQueue.main.async { NSAlert(error: error).runModal() }
                 return
@@ -743,7 +842,7 @@ class ResultsCopyExport: NSObject {
     }
 
     private func exportToFile(filename: String, contentType: UTType, generator: @escaping (CopyData) -> String) {
-        guard let data = gatherData(), let window = delegate?.copyExportWindow() else { return }
+        guard let snapshot = gatherSnapshot(), let window = delegate?.copyExportWindow() else { return }
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = filename
@@ -755,7 +854,7 @@ class ResultsCopyExport: NSObject {
             // until the file lands on disk.
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let content = generator(data)
+                    let content = generator(snapshot.materialize())
                     try content.write(to: url, atomically: true, encoding: .utf8)
                 } catch {
                     DispatchQueue.main.async {
@@ -780,7 +879,7 @@ class ResultsCopyExport: NSObject {
     }
 
     @objc private func exportAsJSON(_: Any?) {
-        guard let data = gatherData(), let window = delegate?.copyExportWindow() else { return }
+        guard let snapshot = gatherSnapshot(), let window = delegate?.copyExportWindow() else { return }
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "export.json"
@@ -790,6 +889,7 @@ class ResultsCopyExport: NSObject {
             guard response == .OK, let url = panel.url else { return }
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
+                    let data = snapshot.materialize()
                     // NULL becomes JSON `null`, not `""`.
                     let jsonArray: [[String: Any]] = data.rows.map { row in
                         let values: [Any] = row.map { $0.map { $0 as Any } ?? NSNull() }

@@ -20,6 +20,25 @@ extension PharosCore {
         try callSyncVoid(id: id) { pharos_delete_connection($0) }
     }
 
+    /// Save a connection off the caller's thread.
+    static func saveConnectionAsync(_ config: ConnectionConfig) async throws {
+        let jsonStr = String(decoding: try JSONEncoder.pharos.encode(config), as: UTF8.self)
+        let _: EmptyResult = try await withAsyncCallback { callback, context in
+            jsonStr.withCString { cJson in
+                pharos_save_connection_async(cJson, callback, context)
+            }
+        }
+    }
+
+    /// Delete a connection off the caller's thread.
+    static func deleteConnectionAsync(id: String) async throws {
+        let _: EmptyResult = try await withAsyncCallback { callback, context in
+            id.withCString { cId in
+                pharos_delete_connection_async(cId, callback, context)
+            }
+        }
+    }
+
     /// Persist a new ordering of connections. `ids` is the full ordered list
     /// of connection IDs (top-to-bottom in the UI).
     static func reorderConnections(ids: [String]) throws {

@@ -12,7 +12,7 @@ enum DrillSqlTranslator {
             let hasNull = vals.contains(PharosBlanks.sentinel)
             var parts: [String] = []
             if !reals.isEmpty {
-                let list = reals.map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" }.joined(separator: ", ")
+                let list = reals.map { "'" + $0.replacingOccurrences(of: "'", with: "''", options: .literal) + "'" }.joined(separator: ", ")
                 parts.append("\(ident(ref)) IN (\(list))")
             }
             if hasNull { parts.append("\(ident(ref)) IS NULL") }

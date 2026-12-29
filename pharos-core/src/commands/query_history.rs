@@ -23,6 +23,10 @@ pub struct QueryHistoryResultData {
     /// ...). That mixture is deliberate: Swift's `RowIdentity` carries
     /// snake_case CodingKeys while the tag models carry none. Do not unify it.
     pub row_identity: Option<Box<serde_json::value::RawValue>>,
+    /// Raw PRB1 rows block when the caller asked for a block (`want_block = true`)
+    /// and the stored entry holds a PRB1 block, skipping JSON serialization/parsing.
+    #[serde(skip)]
+    pub rows_block: Option<Vec<u8>>,
 }
 
 /// Load query history entries with optional filtering
@@ -155,9 +159,20 @@ pub async fn batch_delete_query_history_entries(
         .map_err(|e| format!("Failed to batch delete history entries: {}", e))
 }
 
-/// Load cached result data for a specific history entry
+/// Load cached result data for a specific history entry as JSON.
 pub async fn get_query_history_result(
     entry_id: String,
+    state: &AppState,
+) -> Result<Option<QueryHistoryResultData>, String> {
+    get_query_history_result_with_block(entry_id, false, state).await
+}
+
+/// Load cached result data for a specific history entry. When `want_block` is
+/// true and the stored rows are a PRB1 block, they are returned directly in
+/// `rows_block` without JSON conversion.
+pub async fn get_query_history_result_with_block(
+    entry_id: String,
+    want_block: bool,
     state: &AppState,
 ) -> Result<Option<QueryHistoryResultData>, String> {
     // The lock covers the READ only. The gunzip and the parse below can take a
@@ -169,21 +184,37 @@ pub async fn get_query_history_result(
             .map_err(|e| format!("Failed to load history result: {}", e))?
     };
     let result = blobs
-        .map(sqlite::decode_query_history_result)
+        .map(sqlite::decode_query_history_result_raw)
         .transpose()
         .map_err(|e| format!("Failed to load history result: {}", e))?;
 
     match result {
-        Some((columns_json, rows_json, identity_json)) => {
+        Some((columns_json, stored_rows, identity_json)) => {
             let columns = serde_json::value::RawValue::from_string(columns_json)
                 .map_err(|e| format!("Failed to parse cached columns: {}", e))?;
-            let rows = serde_json::value::RawValue::from_string(rows_json)
-                .map_err(|e| format!("Failed to parse cached rows: {}", e))?;
+            let (rows, rows_block) = match (stored_rows, want_block) {
+                (sqlite::StoredResultRows::Block(block), true) => (
+                    serde_json::value::RawValue::from_string("[]".to_string()).expect("[] is JSON"),
+                    Some(block),
+                ),
+                (sqlite::StoredResultRows::Block(block), false) => {
+                    let json = super::result_block::to_json_rows(&block)
+                        .map_err(|e| format!("Failed to decode cached rows block: {}", e))?;
+                    let raw = serde_json::value::RawValue::from_string(json)
+                        .map_err(|e| format!("Failed to parse cached rows: {}", e))?;
+                    (raw, None)
+                }
+                (sqlite::StoredResultRows::Json(rows_json), _) => {
+                    let raw = serde_json::value::RawValue::from_string(rows_json)
+                        .map_err(|e| format!("Failed to parse cached rows: {}", e))?;
+                    (raw, None)
+                }
+            };
             // A stored block that will not parse is not worth failing a reopen
             // over: the result then falls to the fingerprint tier.
             let row_identity = identity_json
                 .and_then(|s| serde_json::value::RawValue::from_string(s).ok());
-            Ok(Some(QueryHistoryResultData { columns, rows, row_identity }))
+            Ok(Some(QueryHistoryResultData { columns, rows, row_identity, rows_block }))
         }
         None => Ok(None),
     }
@@ -222,6 +253,7 @@ mod tests {
             columns: raw(r#"[{"name": "id", "data_type": "int4"}]"#),
             rows: raw(r#"[["42"]]"#),
             row_identity: Some(raw(&serde_json::to_string(&identity).unwrap())),
+            rows_block: None,
         };
         let json = serde_json::to_string(&payload).unwrap();
 
@@ -248,6 +280,7 @@ mod tests {
             columns: raw("[]"),
             rows: raw("[]"),
             row_identity: None,
+            rows_block: None,
         };
         let json = serde_json::to_string(&payload).unwrap();
         assert!(json.contains("\"rowIdentity\":null"), "got {}", json);

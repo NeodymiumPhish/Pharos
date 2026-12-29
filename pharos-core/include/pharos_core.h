@@ -129,6 +129,19 @@ typedef void (*ProgressCallback)(void *context, uint64_t rows_loaded);
  char *pharos_delete_connection(const char *connection_id);
 
 /**
+ * Save a connection asynchronously off the caller's thread.
+ */
+ void pharos_save_connection_async(const char *json, AsyncCallback callback, void *context);
+
+/**
+ * Delete a connection asynchronously off the caller's thread.
+ */
+
+void pharos_delete_connection_async(const char *connection_id,
+                                    AsyncCallback callback,
+                                    void *context);
+
+/**
  * Connect to PostgreSQL. Calls `callback` when done.
  */
  void pharos_connect(const char *connection_id, AsyncCallback callback, void *context);

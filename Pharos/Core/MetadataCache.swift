@@ -52,6 +52,7 @@ final class MetadataCache: ObservableObject {
     private var loadedAt: [String: Date] = [:]
     private var loadTasks: [String: Task<Void, Never>] = [:]
     private var detailTasks: [String: Task<Void, Never>] = [:]
+    private var detailGenerations: [String: Int] = [:]
 
     init(loader: MetadataLoader, ttlMinutes: @escaping () -> Int) {
         self.loader = loader
@@ -91,8 +92,14 @@ final class MetadataCache: ObservableObject {
                     $0.schemas = schemas
                     $0.isLoading = false
                 }
-                await loadDetails(connectionId: connectionId, schemas: schemas)
-                guard !Task.isCancelled else { return }
+                let gen = (detailGenerations[connectionId] ?? 0) + 1
+                detailGenerations[connectionId] = gen
+                let task = Task {
+                    await self.loadDetails(connectionId: connectionId, schemas: schemas, generation: gen)
+                }
+                detailTasks[connectionId] = task
+                await task.value
+                guard !Task.isCancelled, detailGenerations[connectionId] == gen else { return }
                 loadedAt[connectionId] = Date()
             } catch {
                 update(connectionId) { $0.isLoading = false }
@@ -106,8 +113,13 @@ final class MetadataCache: ObservableObject {
     func prioritize(schema: String, connectionId: String) {
         guard let entry = entries[connectionId], entry.tables[schema] == nil else { return }
         detailTasks[connectionId]?.cancel()
+        let gen = (detailGenerations[connectionId] ?? 0) + 1
+        detailGenerations[connectionId] = gen
         detailTasks[connectionId] = Task {
-            await loadDetails(connectionId: connectionId, schemas: entry.schemas, priority: schema)
+            await loadDetails(connectionId: connectionId, schemas: entry.schemas, priority: schema, generation: gen)
+            if !Task.isCancelled && self.detailGenerations[connectionId] == gen {
+                self.loadedAt[connectionId] = Date()
+            }
         }
     }
 
@@ -157,7 +169,7 @@ final class MetadataCache: ObservableObject {
     }
 
     /// Load tables and columns for `schemas`, the priority schema first.
-    private func loadDetails(connectionId: String, schemas: [SchemaInfo], priority: String? = nil) async {
+    private func loadDetails(connectionId: String, schemas: [SchemaInfo], priority: String? = nil, generation: Int) async {
         let ordered: [SchemaInfo]
         if let priority {
             ordered = schemas.filter { $0.name == priority } + schemas.filter { $0.name != priority }
@@ -173,12 +185,13 @@ final class MetadataCache: ObservableObject {
         // every schema: each publish reaches every window's subscribers, and
         // an N-schema load must not cost N full propagations.
         for schema in ordered {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, detailGenerations[connectionId] == generation else { return }
             if allTables[schema.name] != nil { continue }
             do {
-                let schemaTables = try await loader.tables(connectionId, schema.name)
-                let schemaColumns = try await loader.columns(connectionId, schema.name)
-                guard !Task.isCancelled else { return }
+                async let tablesCall = loader.tables(connectionId, schema.name)
+                async let columnsCall = loader.columns(connectionId, schema.name)
+                let (schemaTables, schemaColumns) = try await (tablesCall, columnsCall)
+                guard !Task.isCancelled, detailGenerations[connectionId] == generation else { return }
 
                 allTables[schema.name] = schemaTables
                 var byTable: [String: [ColumnInfo]] = [:]
@@ -203,7 +216,7 @@ final class MetadataCache: ObservableObject {
             }
         }
 
-        guard !Task.isCancelled, entries[connectionId] != nil else { return }
+        guard !Task.isCancelled, detailGenerations[connectionId] == generation, entries[connectionId] != nil else { return }
         let (t, c) = (allTables, allColumns)
         update(connectionId) {
             $0.tables = t

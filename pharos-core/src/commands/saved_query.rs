@@ -68,25 +68,27 @@ pub async fn batch_delete_saved_queries(
 
 /// Stage one result of a Session save (see `db::saved_query_results`).
 ///
-/// `block`: the rows as a PRB1 block, in place of `row.rows`. The stored text
-/// is written from it (`result_block::to_json_rows`), so the app does not
-/// encode every row to JSON itself. Same JSON shape as before; the one
-/// byte difference is that `/` is not escaped as `\/` (as in history blobs).
+/// `block`: the rows as a PRB1 block, in place of `row.rows`. Stored compressed
+/// directly without converting every row through JSON; readers receive the PRB1
+/// block directly when requesting one, or transparent JSON conversion otherwise.
 pub async fn stage_saved_query_result(
     state: &AppState,
-    mut row: StageSavedQueryResult,
+    row: StageSavedQueryResult,
     block: Option<&[u8]>,
 ) -> Result<StagedSavedQueryResult, String> {
-    if let Some(block) = block {
-        let json = super::result_block::to_json_rows(block).map_err(|e| format!("Session result rows: {}", e))?;
-        row.rows = Some(serde_json::value::RawValue::from_string(json).map_err(|e| e.to_string())?);
-    }
     let compress = |raw: &Option<Box<serde_json::value::RawValue>>| {
         raw.as_ref().map(|v| sqlite::compress_data(v.get())).transpose()
     };
+    let rows_blob = if let Some(block) = block {
+        super::result_block::ResultBlock::parse(block)
+            .map_err(|e| format!("Session result rows: {}", e))?;
+        Some(sqlite::compress_bytes(block)?)
+    } else {
+        compress(&row.rows)?
+    };
     let blobs = CompressedResult {
         columns: compress(&row.columns)?,
-        rows: compress(&row.rows)?,
+        rows: rows_blob,
         row_identity: compress(&row.row_identity)?,
     };
     let id = uuid::Uuid::new_v4().to_string();
@@ -129,22 +131,49 @@ pub async fn get_saved_query_result(
     state: &AppState,
     result_id: String,
 ) -> Result<Option<QueryHistoryResultData>, String> {
+    get_saved_query_result_with_block(state, result_id, false).await
+}
+
+/// One stored result; when `want_block` is true and stored rows are a PRB1
+/// block, returns them directly in `rows_block` without JSON conversion.
+pub async fn get_saved_query_result_with_block(
+    state: &AppState,
+    result_id: String,
+    want_block: bool,
+) -> Result<Option<QueryHistoryResultData>, String> {
     let blobs = {
         let db = state.metadata_db.lock().map_err(|e| e.to_string())?;
         saved_query_results::get_blobs(&db, &result_id)
             .map_err(|e| format!("Failed to load a Session result: {}", e))?
     };
-    let Some((columns, rows, identity)) = blobs else { return Ok(None) };
+    let Some((columns, rows_raw, identity)) = blobs else { return Ok(None) };
     let raw = |bytes: Vec<u8>| {
         sqlite::decompress_or_passthrough(bytes)
             .and_then(|s| serde_json::value::RawValue::from_string(s).map_err(|e| e.to_string()))
     };
+    let rows_bytes = sqlite::decompress_bytes_or_passthrough(rows_raw)?;
+    let (rows, rows_block) = if rows_bytes.starts_with(b"PRB1") {
+        if want_block {
+            (
+                serde_json::value::RawValue::from_string("[]".to_string()).expect("[] is JSON"),
+                Some(rows_bytes),
+            )
+        } else {
+            let json = super::result_block::to_json_rows(&rows_bytes)
+                .map_err(|e| format!("Failed to decode Session rows block: {}", e))?;
+            (serde_json::value::RawValue::from_string(json).map_err(|e| e.to_string())?, None)
+        }
+    } else {
+        let json = String::from_utf8(rows_bytes).map_err(|e| e.to_string())?;
+        (serde_json::value::RawValue::from_string(json).map_err(|e| e.to_string())?, None)
+    };
     Ok(Some(QueryHistoryResultData {
         columns: raw(columns)?,
-        rows: raw(rows)?,
+        rows,
         // As in history: an identity block that will not parse is not worth
         // failing the open over.
         row_identity: identity.and_then(|b| raw(b).ok()),
+        rows_block,
     }))
 }
 
@@ -220,6 +249,8 @@ mod tests {
         assert_eq!(data.rows.get(), super::super::result_block::to_json_rows(&block).unwrap());
         assert_eq!(super::super::result_block::from_json_rows(data.rows.get()).unwrap(), block,
                    "the stored rows read back as the same block");
+        let block_data = rt.block_on(get_saved_query_result_with_block(&state, metas[0].id.clone(), true)).unwrap().unwrap();
+        assert_eq!(block_data.rows_block.as_deref(), Some(block.as_slice()));
 
         // A bad block is an error, not a silent empty result.
         let row: StageSavedQueryResult = serde_json::from_str(json).unwrap();

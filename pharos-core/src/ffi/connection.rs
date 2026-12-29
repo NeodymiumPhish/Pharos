@@ -71,6 +71,51 @@ pub extern "C" fn pharos_delete_connection(connection_id: *const c_char) -> *mut
     })
 }
 
+/// Save a connection asynchronously off the caller's thread.
+#[no_mangle]
+pub extern "C" fn pharos_save_connection_async(
+    json: *const c_char,
+    callback: AsyncCallback,
+    context: *mut std::ffi::c_void,
+) {
+    let state = app_state();
+    let json_str = unsafe { c_str_to_string(json) };
+    let ctx = context as usize;
+
+    ffi_spawn!(callback, context, async move {
+        let config: crate::models::ConnectionConfig = match serde_json::from_str(&json_str) {
+            Ok(c) => c,
+            Err(e) => {
+                callback_err(callback, ctx, &e.to_string());
+                return;
+            }
+        };
+        match crate::commands::save_connection(config, state).await {
+            Ok(()) => callback_ok(callback, ctx, "{}"),
+            Err(e) => callback_err(callback, ctx, &e),
+        }
+    });
+}
+
+/// Delete a connection asynchronously off the caller's thread.
+#[no_mangle]
+pub extern "C" fn pharos_delete_connection_async(
+    connection_id: *const c_char,
+    callback: AsyncCallback,
+    context: *mut std::ffi::c_void,
+) {
+    let state = app_state();
+    let id = unsafe { c_str_to_string(connection_id) };
+    let ctx = context as usize;
+
+    ffi_spawn!(callback, context, async move {
+        match crate::commands::delete_connection(id, state).await {
+            Ok(()) => callback_ok(callback, ctx, "{}"),
+            Err(e) => callback_err(callback, ctx, &e),
+        }
+    });
+}
+
 /// Connect to PostgreSQL. Calls `callback` when done.
 #[no_mangle]
 pub extern "C" fn pharos_connect(

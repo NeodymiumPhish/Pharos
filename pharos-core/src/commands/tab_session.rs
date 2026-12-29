@@ -577,16 +577,32 @@ fn refusal_before_send(sql: &str) -> Option<String> {
 }
 
 /// On a read-only connection: the obvious ways a card would turn writes on.
-fn read_only_bypass(sql: &str) -> bool {
-    let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-    let starts = |w: &str| flat.starts_with(w);
-    // SET / RESET / set_config() / ALTER … SET of either read-only setting.
-    let writes_setting = flat.contains("transaction_read_only")
-        && (starts("set ") || starts("reset ") || flat.contains("set_config") || starts("alter "));
-    // BEGIN READ WRITE, START TRANSACTION READ WRITE, SET [SESSION
-    // CHARACTERISTICS AS] TRANSACTION READ WRITE.
-    let read_write = flat.contains("read write") && (starts("begin") || starts("start ") || starts("set "));
-    writes_setting || read_write
+/// Inspects every statement chunk after `split_chunks` strips leading `--` and
+/// `/* ... */` comments so leading comments or multi-statement prefixes cannot
+/// evade detection.
+pub(crate) fn read_only_bypass(sql: &str) -> bool {
+    for chunk in split_chunks(sql) {
+        if chunk.body.is_empty() {
+            continue;
+        }
+        let flat = chunk
+            .body(sql)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let starts = |w: &str| flat.starts_with(w);
+        // SET / RESET / set_config() / ALTER … SET of either read-only setting.
+        let writes_setting = flat.contains("transaction_read_only")
+            && (starts("set ") || starts("reset ") || flat.contains("set_config") || starts("alter "));
+        // BEGIN READ WRITE, START TRANSACTION READ WRITE, SET [SESSION
+        // CHARACTERISTICS AS] TRANSACTION READ WRITE.
+        let read_write = flat.contains("read write") && (starts("begin") || starts("start ") || starts("set "));
+        if writes_setting || read_write {
+            return true;
+        }
+    }
+    false
 }
 
 // MARK: - Reading rows
@@ -970,8 +986,24 @@ pub(crate) fn strict_search_path_sql(schema: &str) -> Result<String, String> {
     Ok(set_sql.replacen("SET search_path TO ", "SET LOCAL search_path TO ", 1))
 }
 
+const BLOCKED_OUTPUT_FUNCTIONS: &[&str] = &[
+    "pg_get_viewdef",
+    "pg_get_functiondef",
+    "pg_get_indexdef",
+    "pg_get_constraintdef",
+    "pg_get_triggerdef",
+    "pg_get_ruledef",
+    "pg_get_partkeydef",
+    "pg_relation_filepath",
+    "table_to_xml",
+    "query_to_xml",
+    "cursor_to_xml",
+    "database_to_xml",
+    "schema_to_xml",
+];
+
 /// Inspect a PostgreSQL `EXPLAIN (FORMAT JSON, VERBOSE)` plan tree and refuse
-/// any node that touches a relation or function outside `allowed_schema`.
+/// any node that touches a relation or cross-schema helper outside `allowed_schema`.
 pub(crate) fn check_explain_plan_schemas(plan: &serde_json::Value, allowed_schema: &str) -> Result<(), String> {
     match plan {
         serde_json::Value::Array(items) => items.iter().try_for_each(|v| check_explain_plan_schemas(v, allowed_schema)),
@@ -990,6 +1022,20 @@ pub(crate) fn check_explain_plan_schemas(plan: &serde_json::Value, allowed_schem
                     ));
                 }
             }
+            if let Some(serde_json::Value::Array(outputs)) = map.get("Output") {
+                for expr in outputs {
+                    if let Some(s) = expr.as_str() {
+                        for called in super::sql_lexer::call_identifiers(s) {
+                            if BLOCKED_OUTPUT_FUNCTIONS.contains(&called.as_str()) {
+                                return Err(schema_refusal(
+                                    &format!("Function {called}() can expose objects outside this schema."),
+                                    allowed_schema,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             map.values().try_for_each(|v| check_explain_plan_schemas(v, allowed_schema))
         }
         _ => Ok(()),
@@ -997,14 +1043,19 @@ pub(crate) fn check_explain_plan_schemas(plan: &serde_json::Value, allowed_schem
 }
 
 fn strip_explain_prefix(statement: &str) -> &str {
-    let mut rest = statement.trim_start();
-    let Some(head) = rest.get(..7) else { return statement };
+    let body = split_chunks(statement)
+        .into_iter()
+        .find(|c| !c.body.is_empty())
+        .map(|c| c.body(statement))
+        .unwrap_or(statement);
+    let mut rest = body.trim_start();
+    let Some(head) = rest.get(..7) else { return body };
     if !head.eq_ignore_ascii_case("EXPLAIN") {
-        return statement;
+        return body;
     }
     let after = &rest[7..];
     if !after.starts_with(|c: char| c.is_whitespace() || c == '(') {
-        return statement;
+        return body;
     }
     rest = after.trim_start();
     if let Some(a) = rest.get(..7).filter(|h| h.eq_ignore_ascii_case("ANALYZE")) {
@@ -1039,25 +1090,37 @@ pub(crate) async fn pg_check_allowed_schema(
     sql: &str,
     allowed_schema: &str,
 ) -> Result<(), String> {
-    let inner = strip_explain_prefix(sql).trim().trim_end_matches(';').trim();
-    if inner.is_empty() {
-        return Ok(());
+    for chunk in split_chunks(sql) {
+        if chunk.body.is_empty() {
+            continue;
+        }
+        let inner = strip_explain_prefix(chunk.body(sql)).trim().trim_end_matches(';').trim();
+        if inner.is_empty() {
+            continue;
+        }
+        let s = shape(inner);
+        let word = first_word(inner);
+        let plannable = s.cursorable || matches!(word.as_str(), "insert" | "update" | "delete" | "merge");
+        if !plannable {
+            if matches!(word.as_str(), "do" | "call" | "copy" | "show" | "execute" | "prepare" | "set" | "reset") {
+                return Err(schema_refusal(
+                    &format!("{} statements cannot be verified against a single schema.", word.to_ascii_uppercase()),
+                    allowed_schema,
+                ));
+            }
+            continue;
+        }
+        let explain_sql = format!("EXPLAIN (FORMAT JSON, VERBOSE) {inner}");
+        let row = conn
+            .fetch_one(sqlx::raw_sql(&explain_sql))
+            .await
+            .map_err(|e| format_db_error(&e))?;
+        let plan: serde_json::Value = row
+            .try_get(0)
+            .map_err(|e| format_db_error(&e))?;
+        check_explain_plan_schemas(&plan, allowed_schema)?;
     }
-    let s = shape(inner);
-    let word = first_word(inner);
-    let plannable = s.cursorable || matches!(word.as_str(), "insert" | "update" | "delete");
-    if !plannable {
-        return Ok(());
-    }
-    let explain_sql = format!("EXPLAIN (FORMAT JSON, VERBOSE) {inner}");
-    let row = conn
-        .fetch_one(sqlx::raw_sql(&explain_sql))
-        .await
-        .map_err(|e| format_db_error(&e))?;
-    let plan: serde_json::Value = row
-        .try_get(0)
-        .map_err(|e| format_db_error(&e))?;
-    check_explain_plan_schemas(&plan, allowed_schema)
+    Ok(())
 }
 
 async fn current_search_path(conn: &mut PgConnection) -> Option<String> {
@@ -1069,7 +1132,9 @@ async fn current_search_path(conn: &mut PgConnection) -> Option<String> {
 
 async fn restore_search_path(conn: &mut PgConnection, path: &str) {
     let sql = format!("SET search_path = {}", path);
-    let _ = exec(conn, &sql).await;
+    if let Err(e) = exec(conn, &sql).await {
+        log::warn!("Failed to restore search_path to {}: {}", path, e);
+    }
 }
 
 const GUARD_ALLOW: &str = "The user can allow it in Pharos: Settings ▸ Security & Privacy ▸ AI apps that can change data. Pharos then asks them about each run.";
@@ -1078,10 +1143,45 @@ fn guard_refusal(why: &str) -> String {
     format!("{GUARD_REFUSAL} This one {why}. {GUARD_ALLOW}")
 }
 
+const GUARDED_BLOCKED_PG_FUNCTIONS: &[&str] = &[
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "pg_ls_logdir",
+    "pg_ls_waldir",
+    "pg_ls_tmpdir",
+    "pg_ls_archive_statusdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_replslotdir",
+    "pg_stat_file",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_promote",
+    "pg_log_backend_memory_contexts",
+    "lo_import",
+    "lo_export",
+    "dblink",
+    "dblink_exec",
+    "dblink_connect",
+    "dblink_connect_u",
+    "dblink_open",
+    "dblink_send_query",
+    "set_config",
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+];
+
 /// Why a guarded run is refused before it is sent: it must be ONE statement
 /// that reads (SELECT, WITH, VALUES, TABLE, EXPLAIN, SHOW). The read-only
 /// transaction below is what holds a statement to that; this keeps a card
-/// from ending the transaction (`COMMIT; DELETE …`) and running on after it.
+/// from ending the transaction (`COMMIT; DELETE …`) and running on after it,
+/// and blocks server-file/admin functions that PostgreSQL permits even inside
+/// `BEGIN TRANSACTION READ ONLY`.
 fn guarded_refusal(sql: &str, s: &Shape) -> Option<String> {
     if s.multiple {
         return Some(guard_refusal("holds more than one statement"));
@@ -1090,6 +1190,11 @@ fn guarded_refusal(sql: &str, s: &Shape) -> Option<String> {
     let word = first_word(first);
     if s.transaction_control || !(s.cursorable || matches!(word.as_str(), "explain" | "show")) {
         return Some(guard_refusal(&format!("is {}, not a read", if word.is_empty() { "a statement".to_string() } else { word.to_ascii_uppercase() })));
+    }
+    for called in super::sql_lexer::call_identifiers(sql) {
+        if GUARDED_BLOCKED_PG_FUNCTIONS.contains(&called.as_str()) {
+            return Some(guard_refusal(&format!("calls {}()", called)));
+        }
     }
     None
 }
@@ -1920,12 +2025,14 @@ mod tests {
         let refused = |sql: &str| guarded_refusal(sql, &shape(sql));
         for sql in ["SELECT 1", "select * from t;", "WITH c AS (SELECT 1) SELECT * FROM c", "VALUES (1)", "TABLE t",
                     "(SELECT 1)", "EXPLAIN SELECT 1", "EXPLAIN ANALYZE SELECT 1", "SHOW work_mem",
-                    "-- note\nSELECT 1"] {
+                    "-- note\nSELECT 1", "SELECT 'pg_read_file(1)'", "SELECT 1 -- pg_terminate_backend(1)"] {
             assert_eq!(refused(sql), None, "{sql}");
         }
         for sql in ["SELECT 1; SELECT 2", "COMMIT; DELETE FROM t", "BEGIN", "COMMIT", "DO $$ BEGIN DELETE FROM t; END $$",
                     "DELETE FROM t", "CREATE TABLE x AS SELECT 1", "CALL p()", "COPY t TO PROGRAM 'sh'", "SET ROLE x",
-                    "REVOKE ALL ON t FROM u", "MERGE INTO t USING s ON true WHEN MATCHED THEN DO NOTHING"] {
+                    "REVOKE ALL ON t FROM u", "MERGE INTO t USING s ON true WHEN MATCHED THEN DO NOTHING",
+                    "SELECT pg_read_file('/etc/passwd')", "SELECT \"pg_terminate_backend\"(123)",
+                    "SELECT pg_catalog.set_config('work_mem', '1GB', false)", "SELECT dblink('host=evil', 'SELECT 1')"] {
             let why = refused(sql).unwrap_or_else(|| panic!("allowed: {sql}"));
             assert!(why.starts_with(GUARD_REFUSAL), "{why}");
         }

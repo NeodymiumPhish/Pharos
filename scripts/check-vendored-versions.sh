@@ -96,11 +96,17 @@ def newest_in_series(tags, pinned, depth):
     same = [t for t in tags if numbers(t)[:depth] == want]
     return max(same, key=numbers) if same else None
 
-# name, pinned, GitHub repo (None: libpq), series depth (numbers that must
-# match for a security update in the same line; 0 = any newer release).
+def sqlite_tags():
+    rows = get("https://api.github.com/repos/sqlite/sqlite/tags?per_page=40")
+    return [r["name"] for r in rows
+            if r.get("name", "").startswith("version-") and len(numbers(r["name"])) >= 2]
+
+# name, pinned, GitHub repo (None: libpq, "sqlite/sqlite": tags), series depth
+# (numbers that must match for a security update in the same line; 0 = any newer release).
 checks = [
     ("DuckDB", pinned_var("DUCKDB_TAG"), "duckdb/duckdb", 2),
     ("vcpkg", pinned_var("VCPKG_TAG"), "microsoft/vcpkg", 0),
+    ("SQLite", pinned_var("SQLITE_VERSION"), "sqlite/sqlite", 0),
     ("OpenSSL", port_version("openssl"), "openssl/openssl", 2),
     ("curl", port_version("curl"), "curl/curl", 0),
     ("libpq", port_version("libpq"), None, 1),
@@ -122,6 +128,10 @@ for name, pinned, repo, depth in checks:
     try:
         if repo is None:
             series = newest = libpq_latest(pinned)
+        elif repo == "sqlite/sqlite":
+            tags = sqlite_tags()
+            newest = max(tags, key=numbers)
+            series = newest
         else:
             tags = releases(repo)
             newest = max(tags, key=numbers)

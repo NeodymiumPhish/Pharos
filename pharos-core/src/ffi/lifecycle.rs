@@ -22,6 +22,13 @@ const SHUTDOWN_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 /// Returns true on success.
 #[no_mangle]
 pub extern "C" fn pharos_init(app_data_dir: *const c_char) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pharos_init_inner(app_data_dir)
+    }))
+    .unwrap_or(false)
+}
+
+fn pharos_init_inner(app_data_dir: *const c_char) -> bool {
     // Initialize logger. The BUILT filter is `trace` so that every record in
     // the crate can reach the logger, and the effective level is then capped
     // to `warn` — which is what the engine has always written — through
@@ -76,7 +83,12 @@ pub extern "C" fn pharos_init(app_data_dir: *const c_char) -> bool {
     {
         let db = state.metadata_db.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(configs) = crate::db::sqlite::load_connections(&db) {
-            let connection_ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
+            // DuckDB connections store no Keychain password; skip them during legacy migration probes.
+            let connection_ids: Vec<String> = configs
+                .iter()
+                .filter(|c| c.engine != crate::models::Engine::Duckdb)
+                .map(|c| c.id.clone())
+                .collect();
             match crate::db::credentials::migrate_legacy_passwords(&connection_ids) {
                 Ok(passwords) => {
                     state.init_password_cache(passwords);
@@ -124,6 +136,10 @@ pub extern "C" fn pharos_init(app_data_dir: *const c_char) -> bool {
 /// process exit.
 #[no_mangle]
 pub extern "C" fn pharos_shutdown() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(pharos_shutdown_inner));
+}
+
+fn pharos_shutdown_inner() {
     let Some(state) = APP_STATE.get() else { return };
     let Some(runtime) = RUNTIME.get() else { return };
 

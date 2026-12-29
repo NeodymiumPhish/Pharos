@@ -21,7 +21,9 @@ enum CrashLogger {
             return
         }
         let logsDir = libraryURL.appendingPathComponent("Logs/Pharos", isDirectory: true)
-        try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+        chmod(logsDir.path, 0o700)
 
         let timestamp = timestampFormatter.string(from: Date())
         let fileURL = logsDir.appendingPathComponent("pharos-crash-\(timestamp).log")
@@ -38,6 +40,7 @@ enum CrashLogger {
         """
 
         try? body.write(to: fileURL, atomically: true, encoding: .utf8)
+        chmod(fileURL.path, 0o600)
     }
 
     fileprivate static func handle(_ exception: NSException) {

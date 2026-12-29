@@ -670,24 +670,61 @@ pub async fn clone_table(connection_id: String, options: CloneTableOptions, stat
     .await
 }
 
+/// Reject DDL fragments containing multiple statements, comments, or unbalanced
+/// parentheses before interpolating DuckDB catalog metadata into `CREATE TABLE`.
+fn validate_ddl_fragment(label: &str, fragment: &str) -> Result<(), String> {
+    let chunks = crate::commands::sql_lexer::split_chunks(fragment);
+    if chunks.iter().filter(|c| !c.body.is_empty()).count() != 1 || chunks.iter().any(|c| c.terminated) {
+        return Err(format!("Refused unsafe {label} in cloned table definition."));
+    }
+    let mut depth: i32 = 0;
+    let bytes = fragment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => i = crate::commands::sql_lexer::skip_single_quoted(bytes, i),
+            b'"' => i = crate::commands::sql_lexer::skip_double_quoted(bytes, i),
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i = crate::commands::sql_lexer::skip_line_comment(bytes, i);
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i = crate::commands::sql_lexer::skip_block_comment(bytes, i);
+            }
+            b'(' => { depth += 1; i += 1; }
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!("Refused unbalanced {label} in cloned table definition."));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if depth != 0 {
+        return Err(format!("Refused unbalanced {label} in cloned table definition."));
+    }
+    Ok(())
+}
+
 fn clone_in_transaction(c: &Connection, options: &CloneTableOptions) -> Result<CloneTableResult, String> {
     {
         let source = qualified(c, &options.source_schema, &options.source_table)?;
         let target = qualified(c, &options.target_schema, &options.target_table)?;
         let cols = catalog::columns(c, &options.source_schema, &options.source_table)?;
-        let lines: Vec<String> = cols
-            .iter()
-            .map(|col| {
-                let mut line = format!("{} {}", quote_ident(&col.name), col.data_type);
-                if !col.is_nullable {
-                    line.push_str(" NOT NULL");
-                }
-                if let Some(d) = &col.column_default {
-                    line.push_str(&format!(" DEFAULT {}", d));
-                }
-                line
-            })
-            .collect();
+        let mut lines: Vec<String> = Vec::with_capacity(cols.len());
+        for col in &cols {
+            validate_ddl_fragment("column data type", &col.data_type)?;
+            let mut line = format!("{} {}", quote_ident(&col.name), col.data_type);
+            if !col.is_nullable {
+                line.push_str(" NOT NULL");
+            }
+            if let Some(d) = &col.column_default {
+                validate_ddl_fragment("column default", d)?;
+                line.push_str(&format!(" DEFAULT {}", d));
+            }
+            lines.push(line);
+        }
         c.execute_batch(&format!("CREATE TABLE {} ({})", target, lines.join(", "))).map_err(|e| format!("Failed to create table: {}", e))?;
         let rows = if options.include_data {
             let n = c

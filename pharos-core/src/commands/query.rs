@@ -576,13 +576,14 @@ pub(crate) fn history_entry(
     }
 }
 
-/// A result's cached blobs: columns, rows and the identity block, as JSON text.
-pub(crate) type ResultCache = (String, String, Option<String>);
+/// A result's cached blobs: columns JSON, raw PRB1 rows block, and optional
+/// row identity JSON. Storing the PRB1 block directly skips JSON serialization
+/// on save and JSON parsing on reopen.
+pub(crate) type ResultCache = (String, Vec<u8>, Option<String>);
 
 /// The blobs to cache for a result, or None for an empty result or one over
-/// the per-result cap (10 MB of uncompressed JSON). Built by the caller rather
-/// than in the blocking task, so the task owns plain text and the row tree is
-/// moved into the result once, not cloned.
+/// the per-result cap (10 MB of raw PRB1 bytes). Built by the caller rather
+/// than in the blocking task so the result owns its buffers cleanly.
 pub(crate) fn result_cache(
     columns: &[ColumnDef],
     rows: &Rows,
@@ -591,21 +592,16 @@ pub(crate) fn result_cache(
     if rows.is_empty() {
         return None;
     }
-    // A block over 16 MB writes more than 10 MB of JSON: per cell the block
-    // holds the text plus a 4-byte offset, the JSON the text plus at least 3
-    // bytes (quotes and a comma, or `null,`), so the JSON is at least ~3/4 of
-    // the block. Such a result was never cached; skip the serialization.
-    if rows.block().len() > 16_000_000 {
+    let block = rows.block();
+    if block.len() > 10_000_000 {
         return None;
     }
     let columns_json = serde_json::to_string(columns).unwrap_or_default();
-    let rows_json = serde_json::to_string(rows).unwrap_or_default();
-    let identity_json = row_identity.and_then(|id| serde_json::to_string(id).ok());
-    if columns_json.len() + rows_json.len() < 10_000_000 {
-        Some((columns_json, rows_json, identity_json))
-    } else {
-        None
+    if columns_json.len() + block.len() >= 10_000_000 {
+        return None;
     }
+    let identity_json = row_identity.and_then(|id| serde_json::to_string(id).ok());
+    Some((columns_json, block.to_vec(), identity_json))
 }
 
 /// Save a run to query history. The ROW is inserted now, synchronously: Swift
@@ -633,12 +629,12 @@ pub(crate) fn record_history(state: &AppState, entry: &QueryHistoryEntry, cache:
         Err(_) => false,
     };
 
-    if let (true, Some((columns_json, rows_json, identity_json))) = (inserted, cache) {
+    if let (true, Some((columns_json, rows_block, identity_json))) = (inserted, cache) {
         let db = Arc::clone(&state.metadata_db);
         let entry_id = entry.id.clone();
         tokio::task::spawn_blocking(move || {
             // Compress first: the store lock is held only for the write.
-            let blobs = sqlite::HistoryResultBlobs::compress(&columns_json, &rows_json, identity_json.as_deref());
+            let blobs = sqlite::HistoryResultBlobs::compress_block(&columns_json, &rows_block, identity_json.as_deref());
             let Ok(db) = db.lock() else { return };
             if let Err(e) = sqlite::attach_query_history_result(&db, &entry_id, &blobs) {
                 log::warn!("Failed to cache query history result: {}", e);

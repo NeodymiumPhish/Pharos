@@ -88,6 +88,7 @@ pub async fn analyze_schema(
     if state.engine_of(&connection_id) == crate::models::Engine::Duckdb {
         return super::duck::analyze_schema(connection_id, schema_name, state).await;
     }
+    state.require_writable(&connection_id)?;
     let pool = state.require_pool(&connection_id)?;
 
     let cached_denied = state.get_analyze_denied(&connection_id, &schema_name);

@@ -21,6 +21,11 @@ main() {
     DUCKDB_TAG="v2.0.0"
     DUCKDB_COMMIT="d54cbbe3df"            # what v2.0.0 points at (checked below)
     VCPKG_TAG="2026.10.16"               # OpenSSL 3.6.5, curl 8.23.0, libpq 18.4 (DuckDB v2.0.0 names 2026.06.24)
+    VCPKG_COMMIT="9eec002df1"            # what 2026.10.16 points at (checked below)
+    SQLITE_VERSION="3.55.0"              # replaces sqlite_scanner's bundled 3.38.1 amalgamation
+    SQLITE_YEAR="2026"
+    SQLITE_AMALGAMATION="sqlite-amalgamation-3550000"
+    SQLITE_SHA256="c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
     DEPLOYMENT_TARGET="26.0"             # the app's minimum macOS (project.yml)
 
     ARCH="${1:-$(uname -m)}"
@@ -36,7 +41,7 @@ main() {
     # never builds on top of the last version's tree.
     WORK="${PHAROS_DUCKDB_WORK:-$CORE/target/duckdb-build}"
     SRC="$WORK/src-$DUCKDB_TAG"
-    VCPKG="$WORK/vcpkg"
+    VCPKG="$WORK/vcpkg-$VCPKG_TAG"
     BUILD="$WORK/build-$DUCKDB_TAG-$ARCH"
     OUT="$CORE/target/duckdb/$RUST_TARGET"
     CONFIG="$CORE/duckdb/extension_config.cmake"
@@ -50,7 +55,7 @@ main() {
     fi
 
     # The stamp: everything that changes what is built.
-    STAMP_INPUT="$(cat "$0" "$CONFIG" "$TRIPLETS/$TRIPLET.cmake"; echo "$DUCKDB_TAG $VCPKG_TAG $DEPLOYMENT_TARGET $ARCH")"
+    STAMP_INPUT="$(cat "$0" "$CONFIG" "$TRIPLETS/$TRIPLET.cmake"; echo "$DUCKDB_TAG $VCPKG_TAG $VCPKG_COMMIT $SQLITE_VERSION $SQLITE_SHA256 $DEPLOYMENT_TARGET $ARCH")"
     STAMP="$(printf '%s' "$STAMP_INPUT" | shasum -a 256 | cut -d' ' -f1)"
     if [ -f "$OUT/stamp" ] && [ "$(cat "$OUT/stamp")" = "$STAMP" ]; then
         echo "build-duckdb: $RUST_TARGET is up to date"
@@ -88,6 +93,11 @@ main() {
             git clone --depth 1 --branch "$VCPKG_TAG" https://github.com/microsoft/vcpkg.git "$VCPKG"
         fi
         "$VCPKG/bootstrap-vcpkg.sh" -disableMetrics
+    fi
+    VCPKG_HEAD="$(git -C "$VCPKG" rev-parse --short=10 HEAD)"
+    if [ "$VCPKG_HEAD" != "$VCPKG_COMMIT" ]; then
+        echo "build-duckdb: $VCPKG is at $VCPKG_HEAD, expected $VCPKG_TAG ($VCPKG_COMMIT)" >&2
+        exit 1
     fi
     export VCPKG_DISABLE_METRICS=1
     # Built ports are reused across builds and architectures (and cached by CI).
@@ -184,6 +194,24 @@ PY
         -DVCPKG_HOST_TRIPLET="$( [ "$(uname -m)" = arm64 ] && echo arm64-osx-pharos || echo x64-osx-pharos )" \
         -DVCPKG_OVERLAY_TRIPLETS="$TRIPLETS" \
         -DVCPKG_MANIFEST_DIR="$MANIFEST_DIR"
+
+    # Replace sqlite_scanner's outdated bundled SQLite (3.38.1) with the pinned,
+    # SHA-256-verified amalgamation before compiling.
+    SQLITE_ZIP="$WORK/$SQLITE_AMALGAMATION.zip"
+    if [ ! -f "$SQLITE_ZIP" ]; then
+        curl -fsSL "https://www.sqlite.org/$SQLITE_YEAR/$SQLITE_AMALGAMATION.zip" -o "$SQLITE_ZIP.tmp"
+        mv "$SQLITE_ZIP.tmp" "$SQLITE_ZIP"
+    fi
+    ACTUAL_SQLITE_SHA="$(shasum -a 256 "$SQLITE_ZIP" | cut -d' ' -f1)"
+    if [ "$ACTUAL_SQLITE_SHA" != "$SQLITE_SHA256" ]; then
+        rm -f "$SQLITE_ZIP"
+        echo "build-duckdb: SQLite amalgamation SHA-256 mismatch: got $ACTUAL_SQLITE_SHA, expected $SQLITE_SHA256" >&2
+        exit 1
+    fi
+    SQLITE_SRC_DIR="$BUILD/release/_deps/sqlite_scanner_extension_fc-src/src/sqlite"
+    [ -d "$SQLITE_SRC_DIR" ] || { echo "build-duckdb: missing sqlite_scanner source dir $SQLITE_SRC_DIR" >&2; exit 1; }
+    unzip -oj "$SQLITE_ZIP" "$SQLITE_AMALGAMATION/sqlite3.c" "$SQLITE_AMALGAMATION/sqlite3.h" -d "$SQLITE_SRC_DIR"
+
     # Only the static libraries Pharos links (step 3): not libduckdb.dylib and
     # not the loadable .duckdb_extension files, which DuckDB builds by default.
     # The two capability archives (2.0) are what 1.x had in the core: the
@@ -229,10 +257,11 @@ PY
     done
     cp "$SRC/src/include/duckdb.h" "$OUT/include/"
 
-    # sqlite_scanner compiles its own SQLite (3.38.1) as C, with global sqlite3_*
-    # names; rusqlite links a newer SQLite into the same binary. Rename every
-    # sqlite3* symbol inside the extension's archive — its SQLite's definitions and
-    # its own references to them — so the two copies never meet.
+    # sqlite_scanner compiles its own SQLite amalgamation ($SQLITE_VERSION,
+    # updated above) as C, with global sqlite3_* names; rusqlite links its own
+    # SQLite into the same binary. Rename every sqlite3* symbol inside the
+    # extension's archive — its SQLite's definitions and its own references to
+    # them — so the two copies never meet.
     SQLITE_EXT="$OUT/lib/libsqlite_scanner_extension.a"
     nm -A "$SQLITE_EXT" 2>/dev/null | awk '{print $NF}' | grep -E '^_sqlite3' | sort -u \
         | awk '{ sub(/^_/, "", $1); print "_" $1 " _pharos_ext_" $1 }' > "$BUILD/sqlite-rename.map"

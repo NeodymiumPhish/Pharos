@@ -639,6 +639,28 @@ pub async fn attach_remote(duck_id: String, url: String, alias: String, state: &
             if taken {
                 return Err(format!("A database named \"{}\" is already attached.", alias_c));
             }
+            // Sandbox deep-link sessions: drop any preloaded cloud credentials,
+            // prevent extension autoload/autoinstall, and clear local directory/path allowlists.
+            let cloud_secrets: Vec<String> = {
+                let mut stmt = c
+                    .prepare("SELECT name FROM duckdb_secrets() WHERE name LIKE 'pharos_cloud_%'")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for secret_name in cloud_secrets {
+                let escaped = secret_name.replace('"', "\"\"");
+                let _ = c.execute_batch(&format!("DROP TEMPORARY SECRET IF EXISTS \"{}\"", escaped));
+            }
+            c.execute_batch(
+                "SET autoinstall_known_extensions = false; \
+                 SET autoload_known_extensions = false; \
+                 SET allowed_directories = []; \
+                 SET allowed_paths = [];",
+            )
+            .map_err(|e| e.to_string())?;
             c.execute_batch(&attach).map_err(|e| e.to_string())
         })
         .await?;

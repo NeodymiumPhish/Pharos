@@ -39,7 +39,7 @@ private func testAcceptedAddresses() {
     expectEqual(address("http://localhost:11434/v1"), "http://localhost:11434/v1", "http to localhost")
     expectEqual(address("http://127.0.0.1:1234/v1"), "http://127.0.0.1:1234/v1", "http to 127.0.0.1")
     expectEqual(address("http://[::1]:8080/v1"), "http://[::1]:8080/v1", "http to ::1")
-    expectEqual(address("http://ollama.localhost/v1"), "http://ollama.localhost/v1", "http to a .localhost name")
+    expectEqual(problem("http://ollama.localhost/v1"), .notEncrypted, "http to a .localhost subdomain is refused on macOS")
 }
 
 private func testRefusedAddresses() {
@@ -63,10 +63,10 @@ private func testRefusedAddresses() {
 }
 
 private func testLoopback() {
-    for host in ["localhost", "LOCALHOST", "localhost.", "a.b.localhost", "127.0.0.1", "127.255.0.9", "::1", "[::1]"] {
+    for host in ["localhost", "LOCALHOST", "localhost.", "127.0.0.1", "127.255.0.9", "::1", "[::1]"] {
         expect(IntelligenceEndpoint.isLoopback(host), "\(host) is this Mac")
     }
-    for host in ["example.com", "localhost.example.com", "notlocalhost", "128.0.0.1", "127.0.0", "127.0.0.1.5",
+    for host in ["a.b.localhost", "example.com", "localhost.example.com", "notlocalhost", "128.0.0.1", "127.0.0", "127.0.0.1.5",
                  "127.0.0.256", "127.a.0.1", "0.0.0.0", "192.168.0.1", "::2", ""] {
         expect(!IntelligenceEndpoint.isLoopback(host), "\(host) is not this Mac")
     }

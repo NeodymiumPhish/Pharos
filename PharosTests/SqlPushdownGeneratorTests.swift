@@ -140,6 +140,18 @@ func runTests() {
     contains(SqlPushdownGenerator.generate(cfg(.bar, [.category: 3, .value: 1], .sum, nb: .b20), userSQL: src, columns: cols)?.sql,
              "width_bucket(", "PostgreSQL keeps width_bucket")
 
+    // Trailing `--` line comment without trailing newline must not swallow closing `)` of `_pharos_src`.
+    let commentedSrc = "SELECT status, amt, ts, age FROM t -- trailing note"
+    for (label, q) in [
+        ("discrete bar", SqlPushdownGenerator.generate(cfg(.bar, [.category: 0, .value: 1], .sum), userSQL: commentedSrc, columns: cols)),
+        ("numeric bar", SqlPushdownGenerator.generate(cfg(.bar, [.category: 3, .value: 1], .sum, nb: .b20), userSQL: commentedSrc, columns: cols)),
+        ("scatter", SqlPushdownGenerator.generate(cfg(.scatter, [.x: 1, .y: 3]), userSQL: commentedSrc, columns: cols)),
+        ("heatmap", SqlPushdownGenerator.generate(cfg(.heatmap, [.x: 0, .y: 2], .count), userSQL: commentedSrc, columns: cols)),
+    ] {
+        expect(q != nil, "trailing comment \(label) generated")
+        contains(q?.sql, "-- trailing note\n)", "trailing comment \(label) newline-terminates before closing paren")
+    }
+
     // When the DuckDB CLI is installed, every DuckDB query must RUN. The CLI
     // is a stand-in for the engine Pharos links; set PHAROS_DUCKDB_CLI to
     // choose one, or leave it unset to use `duckdb` on the PATH.

@@ -281,7 +281,7 @@ enum VariableValueRules {
     private static let emptyListReason = "an empty list"
 
     private static func quoted(_ text: String) -> String {
-        "'" + text.replacingOccurrences(of: "'", with: "''") + "'"
+        "'" + text.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
     }
 
     private static func renderDate(_ value: String) -> Rendering {
@@ -690,6 +690,6 @@ enum ListPasteParser {
         guard trimmed.count >= 2, let first = trimmed.first, first == "'" || first == "\"",
               trimmed.last == first else { return trimmed }
         let quote = String(first)
-        return String(trimmed.dropFirst().dropLast()).replacingOccurrences(of: quote + quote, with: quote)
+        return String(trimmed.dropFirst().dropLast()).replacingOccurrences(of: quote + quote, with: quote, options: .literal)
     }
 }

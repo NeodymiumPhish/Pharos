@@ -56,7 +56,7 @@ enum DataFiles {
 
     /// A path as a SQL string literal: absolute, single quotes doubled.
     static func literal(_ url: URL) -> String {
-        "'" + url.standardizedFileURL.path.replacingOccurrences(of: "'", with: "''") + "'"
+        "'" + url.standardizedFileURL.path.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
     }
 
     /// What a drop (or Insert File Reference…) puts in a card.
@@ -94,10 +94,10 @@ enum DataFiles {
         var arguments = literal(url)
         if kind == .csv || kind == .tsv {
             if let nullString, !nullString.isEmpty {
-                arguments += ", nullstr = '" + nullString.replacingOccurrences(of: "'", with: "''") + "'"
+                arguments += ", nullstr = '" + nullString.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
             }
             if let encoding, !encoding.isEmpty {
-                arguments += ", encoding = '" + encoding.replacingOccurrences(of: "'", with: "''") + "'"
+                arguments += ", encoding = '" + encoding.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
             }
         }
         return "CREATE TABLE \(quoted(schema)).\(quoted(table)) AS FROM \(reader)(\(arguments))"
@@ -117,6 +117,6 @@ enum DataFiles {
     }
 
     static func quoted(_ identifier: String) -> String {
-        "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 }
